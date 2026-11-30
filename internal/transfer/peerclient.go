@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kindlingai/model-loader/internal/server"
 	"github.com/kindlingai/model-loader/internal/store"
@@ -39,12 +41,36 @@ type PeerClient struct {
 	client *http.Client
 }
 
-// NewPeerClient builds a PeerClient. A nil client uses http.DefaultClient.
+// NewPeerClient builds a PeerClient. A nil client uses one whose
+// connections find a peer that went away (see peerTransport).
 func NewPeerClient(client *http.Client) *PeerClient {
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Transport: peerTransport()}
 	}
 	return &PeerClient{client: client}
+}
+
+// peerUserTimeout bounds how long data sent to a peer, a keepalive probe
+// included, may go unacknowledged before the connection is dropped (see
+// setUserTimeout). Within a LAN an ack takes well under a second.
+const peerUserTimeout = 30 * time.Second
+
+// peerTransport is http.DefaultTransport with connections that fail once
+// their peer is gone. A peer pod deleted mid-copy drops packets to its
+// address with no reset: without this, a read waiting on it lasts until
+// keepalive gives up, minutes, and a request sent on a pooled connection
+// to it until the kernel stops retransmitting, a quarter of an hour (#58).
+// A peer that is there but slow to answer (a root pulling the range from
+// its origin first) still acks, so it is waited for.
+func peerTransport() *http.Transport {
+	d := &net.Dialer{
+		Timeout:         10 * time.Second,
+		KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3},
+		Control:         setUserTimeout,
+	}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = d.DialContext
+	return t
 }
 
 // Status fetches a peer's /status.

@@ -267,3 +267,71 @@ func TestDaemonPrefersOlderReadyPeerOverRoot(t *testing.T) {
 		t.Fatalf("older peer served %d blobs, want 3", n)
 	}
 }
+
+// movingDiscoverer finds the peers at addrs[0] the first time it is asked
+// and those at addrs[1] after that, as a root rescheduled to a new address.
+type movingDiscoverer struct {
+	calls atomic.Int32
+	addrs [2][]string
+}
+
+func (m *movingDiscoverer) Peers(ctx context.Context) ([]discovery.Peer, error) {
+	return discovery.NewStatic(m.addrs[min(m.calls.Add(1)-1, 1)]).Peers(ctx)
+}
+
+// The root a peer copies from goes away mid-pass and comes back at a new
+// address. The files left in the pass come from the new one, not each fail
+// on the old address; the next pass fetches the file that failed (#58).
+func TestDaemonRediscoversWhenRootMovesMidPass(t *testing.T) {
+	files := map[string][]byte{"a.bin": pattern(30, 'a'), "b.bin": pattern(30, 'b')}
+	oldStore, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := seedFiles(t, oldStore, "glm", 10, files, "a.bin", "b.bin")
+	oldSrv := server.New(oldStore, fakeStatus{server.StatusResponse{NodeID: "nas", Roles: []string{"root"}}})
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/blob/") {
+			panic(http.ErrAbortHandler) // gone mid-copy
+		}
+		oldSrv.ServeHTTP(w, r)
+	}))
+	t.Cleanup(old.Close)
+	newStore, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedFiles(t, newStore, "glm", 10, files, "a.bin", "b.bin")
+	var inflight, peak atomic.Int32
+	moved := newFleetNode(t, newStore, "nas", &inflight, &peak)
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveManifest(manifest); err != nil {
+		t.Fatal(err)
+	}
+	m := catalog.Model{Name: "glm", Revision: "r1", Source: catalog.Source{Type: catalog.SourceHTTP, URL: "http://unused.invalid"}}
+	disc := &movingDiscoverer{addrs: [2][]string{{old.Listener.Addr().String()}, {moved.addr()}}}
+	d := New(Config{
+		NodeID: "spark-1", Roles: []string{"peer"}, Store: st,
+		Catalog: &catalog.Catalog{Models: []catalog.Model{m}}, Selection: allSelection(),
+		Sources: source.New(nil, ""), Discoverer: disc,
+	})
+	if err := d.Reconcile(context.Background()); err == nil || !strings.Contains(err.Error(), "a.bin") {
+		t.Fatalf("Reconcile = %v, want a.bin to fail", err)
+	}
+	if ms := d.Status().Models; len(ms) != 1 || !strings.Contains(ms[0].Error, "a.bin") {
+		t.Fatalf("status = %+v, want a.bin's failure", ms)
+	}
+	if got, err := os.ReadFile(st.FilePath("glm", "r1", "b.bin")); err != nil || !bytes.Equal(got, files["b.bin"]) {
+		t.Fatalf("b.bin = %q, %v: want it from the moved root in the same pass", got, err)
+	}
+	if err := d.Reconcile(context.Background()); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if ms := d.Status().Models; len(ms) != 1 || ms[0].State != server.StateReady {
+		t.Fatalf("status = %+v, want ready", ms)
+	}
+}

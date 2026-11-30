@@ -6,12 +6,14 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -253,13 +255,22 @@ func (d *Daemon) Run(ctx context.Context, interval time.Duration, onErr func(err
 		}
 		for _, w := range wants {
 			key := want.Key(w.Model.Name, w.Model.Revision)
-			if _, running := busy.LoadOrStore(key, true); running {
+			updates := make(chan want.Want, 1)
+			if v, running := busy.LoadOrStore(key, updates); running {
+				// The pass under way starts what a new request asks for
+				// at a higher priority now (see reconcileModel).
+				ch := v.(chan want.Want)
+				select {
+				case <-ch: // superseded
+				default:
+				}
+				ch <- w
 				continue
 			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				err := d.reconcileModel(ctx, w)
+				err := d.reconcileModel(ctx, w, updates)
 				busy.Delete(key)
 				if err != nil {
 					onErr(fmt.Errorf("model %s: %w", key, err))
@@ -296,7 +307,7 @@ func (d *Daemon) Reconcile(ctx context.Context) error {
 		wg.Add(1)
 		go func(i int, w want.Want) {
 			defer wg.Done()
-			if err := d.reconcileModel(ctx, w); err != nil {
+			if err := d.reconcileModel(ctx, w, nil); err != nil {
 				errs[i] = fmt.Errorf("model %s: %w", want.Key(w.Model.Name, w.Model.Revision), err)
 			}
 		}(i, w)
@@ -377,7 +388,12 @@ func progress(w want.Want, m *store.Manifest, need *want.Need, rs *store.Revisio
 	return ms
 }
 
-func (d *Daemon) reconcileModel(ctx context.Context, w want.Want) error {
+// reconcileModel brings w's manifest and files up to date. Files go
+// highest request priority first, each fetched at its own (see
+// filePriorities). A want received on updates while files are being
+// fetched (one a new request changed) starts the files it gives a higher
+// priority, or adds, at once, alongside those under way.
+func (d *Daemon) reconcileModel(ctx context.Context, w want.Want, updates <-chan want.Want) error {
 	m := w.Model
 	manifest, err := d.cfg.Store.LoadManifest(m.Name, m.Revision)
 	if err != nil {
@@ -465,9 +481,6 @@ func (d *Daemon) reconcileModel(ctx context.Context, w want.Want) error {
 		srcs = discover()
 	}
 
-	// Transfers this pass makes ask for slots at the want's priority, here
-	// and, through the priority header, at a root pulling through.
-	ctx = server.WithPriority(ctx, w.Priority)
 	// A root fetches several files from the origin at once, so a model of
 	// many files is not fetched one file at a time; their segment fetches
 	// share its pull slots all the same (see pullFetch).
@@ -475,77 +488,159 @@ func (d *Daemon) reconcileModel(ctx context.Context, w want.Want) error {
 	if pull {
 		files = d.cfg.PullWorkers
 	}
-	slots := make(chan struct{}, files)
 	var (
-		wg           sync.WaitGroup
-		mu           sync.Mutex // guards errs, lastProgress and stale
+		mu           sync.Mutex // guards errs, lastProgress, started, queued, srcs and stale
 		errs         []error
 		lastProgress = time.Now()
-		stale        bool // a file failed since srcs was found
+		started      = make(map[string]bool) // files this pass has begun
+		queued       = make(map[string]int)  // the priority each file was queued at
+		stale        bool                    // a file failed since srcs was found
 	)
 	twins := sync.OnceValue(d.twins) // see dedup.go; read when first needed
-	for _, fm := range manifest.Files {
-		fn := need.Files[fm.Path]
-		if fn == nil || rs.FileState(fm).Complete {
-			continue
+	// jobsFor returns the files n needs that are neither held nor begun,
+	// and not yet queued at their priority in prio or higher, highest
+	// first, and marks them queued. mu is held.
+	jobsFor := func(n *want.Need, prio map[string]int) []fileJob {
+		var js []fileJob
+		for _, fm := range manifest.Files {
+			fn := n.Files[fm.Path]
+			if fn == nil || started[fm.Path] || rs.FileState(fm).Complete {
+				continue
+			}
+			p := prio[fm.Path]
+			if q, ok := queued[fm.Path]; ok && p <= q {
+				continue
+			}
+			queued[fm.Path] = p
+			js = append(js, fileJob{fm, fn, p})
 		}
-		slots <- struct{}{}
-		mu.Lock()
-		rediscover := stale && !pull
-		stale = false
-		mu.Unlock()
-		if rediscover {
-			// A source may be gone, a root rescheduled to a new address
-			// say: fetch the files left from those there now (#58).
-			srcs = discover()
-		}
-		srcs := srcs
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-slots }()
-			var err error
-			reused := false
-			done := d.writing(m.Name, m.Revision, fm)
-			if d.cfg.Dedup && fn.Whole {
-				reused, err = d.reuseHeld(ctx, m, fm, rs, twins())
-			}
-			switch {
-			case reused || err != nil:
-			case pull:
-				err = d.pullFile(ctx, m, manifest, fm, fn.Segments, fn.Checks)
-			default:
-				err = transfer.FetchFile(ctx, d.cfg.Store, m.Name, m.Revision, fm, rs, srcs.fetchers, transfer.Options{
-					Need: fn.Segments, Order: srcs.order(fm), Limit: d.limit, Priority: w.Priority, Checks: fn.Checks,
-				})
-			}
-			done()
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				// Go on with the other files: one bad piece (a consumer
-				// checksum that does not match, say) must not hold back
-				// every other request for the model. Say so now, not
-				// once every file of a release was tried.
-				err = fmt.Errorf("fetch %s: %w", fm.Path, err)
-				log.Printf("model-loader: %s@%s: %v", m.Name, m.Revision, err)
-				errs = append(errs, err)
-				stale = true
-				ms := progress(w, manifest, need, rs, server.StateDownloading)
-				ms.Error = err.Error()
-				d.setStatus(ms)
-				lastProgress = time.Now()
-				return
-			}
-			// Progress is worked out over every needed segment: at most
-			// once a second, not after each of hundreds of files.
-			if time.Since(lastProgress) >= time.Second {
-				d.setStatus(progress(w, manifest, need, rs, server.StateDownloading))
-				lastProgress = time.Now()
-			}
-		}()
+		slices.SortStableFunc(js, func(a, b fileJob) int { return cmp.Compare(b.prio, a.prio) })
+		return js
 	}
-	wg.Wait()
+	// fetch fetches the files of js in turn, files at a time, skipping
+	// those another call began. Each one's transfers ask for slots at its
+	// priority, here and, through the priority header, at a root pulling
+	// through.
+	fetch := func(js []fileJob) {
+		slots := make(chan struct{}, files)
+		var wg sync.WaitGroup
+		for _, j := range js {
+			slots <- struct{}{}
+			mu.Lock()
+			begun := started[j.fm.Path]
+			started[j.fm.Path] = true
+			rediscover := !begun && stale && !pull
+			stale = stale && !rediscover
+			s := srcs
+			mu.Unlock()
+			if begun {
+				<-slots
+				continue
+			}
+			if rediscover {
+				// A source may be gone, a root rescheduled to a new address
+				// say: fetch the files left from those there now (#58).
+				s = discover()
+				mu.Lock()
+				srcs = s
+				mu.Unlock()
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-slots }()
+				fm, fn := j.fm, j.fn
+				ctx := server.WithPriority(ctx, j.prio)
+				var err error
+				reused := false
+				done := d.writing(m.Name, m.Revision, fm)
+				if d.cfg.Dedup && fn.Whole {
+					reused, err = d.reuseHeld(ctx, m, fm, rs, twins())
+				}
+				switch {
+				case reused || err != nil:
+				case pull:
+					err = d.pullFile(ctx, m, manifest, fm, fn.Segments, fn.Checks)
+				default:
+					err = transfer.FetchFile(ctx, d.cfg.Store, m.Name, m.Revision, fm, rs, s.fetchers, transfer.Options{
+						Need: fn.Segments, Order: s.order(fm), Limit: d.limit, Priority: j.prio, Checks: fn.Checks,
+					})
+				}
+				done()
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					// Go on with the other files: one bad piece (a consumer
+					// checksum that does not match, say) must not hold back
+					// every other request for the model. Say so now, not
+					// once every file of a release was tried.
+					err = fmt.Errorf("fetch %s: %w", fm.Path, err)
+					log.Printf("model-loader: %s@%s: %v", m.Name, m.Revision, err)
+					errs = append(errs, err)
+					stale = true
+					ms := progress(w, manifest, need, rs, server.StateDownloading)
+					ms.Error = err.Error()
+					d.setStatus(ms)
+					lastProgress = time.Now()
+					return
+				}
+				// Progress is worked out over every needed segment: at most
+				// once a second, not after each of hundreds of files.
+				if time.Since(lastProgress) >= time.Second {
+					d.setStatus(progress(w, manifest, need, rs, server.StateDownloading))
+					lastProgress = time.Now()
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	prio := d.filePriorities(m, manifest)
+	mu.Lock()
+	js := jobsFor(need, prio)
+	mu.Unlock()
+	ran := make(chan struct{})
+	go func() {
+		fetch(js)
+		ran <- struct{}{}
+	}()
+	for runs := 1; runs > 0; {
+		select {
+		case <-ran:
+			runs--
+		case nw := <-updates:
+			// A request made since the pass began does not wait for every
+			// file queued before it: its transfers take the next free
+			// slot, ahead of lower-priority ones (#59).
+			n, err := resolveEach(manifest, nw)
+			if err != nil && !errors.Is(err, errSomePieces) {
+				continue
+			}
+			prio := d.filePriorities(m, manifest)
+			mu.Lock()
+			js := jobsFor(n, prio)
+			mu.Unlock()
+			if len(js) == 0 {
+				continue
+			}
+			runs++
+			go func() {
+				defer func() { ran <- struct{}{} }()
+				var needs []spaceNeed
+				for _, j := range js {
+					needs = append(needs, segmentNeeds(manifest, rs, j.fm, j.fn.Segments, d.blockSize())...)
+				}
+				release, err := d.makeRoom(ctx, needs)
+				if err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+					return
+				}
+				defer release()
+				fetch(js)
+			}()
+		}
+	}
 	if err := errors.Join(errs...); err != nil {
 		ms := progress(w, manifest, need, rs, server.StateError)
 		ms.Error = err.Error()

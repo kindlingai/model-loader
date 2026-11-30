@@ -270,12 +270,15 @@ of one catalog model revision, as an entry of the selection file's
   manifest's segment hashes (or a complete file's sha256) verified: those
   are the origin's bytes, so a checksum that does not match them is not
   applied (see `docs/design.md`).
-- `priority`: models with a higher-priority request start first, and when
-  a transfer slot (`-max-concurrent-transfers`) comes free, a waiting
-  segment of the highest-priority model takes it. Blob requests for it
-  carry the priority in `X-Priority`, so a root pulling through admits
-  them the same way to its `-pull-workers` slots. It does not stop a
-  transfer already running. Default 0, as for the selection file.
+- `priority`: models with a higher-priority request start first. The
+  files a request needs are fetched at its priority, ahead of the rest of
+  the model (what the selection file wants is fetched at 0), even when
+  the request is made while the model is being fetched: when a transfer
+  slot (`-max-concurrent-transfers`) comes free, a waiting segment of the
+  highest priority takes it. Blob requests for it carry the priority in
+  `X-Priority`, so a root pulling through admits them the same way to its
+  `-pull-workers` slots. It does not stop a transfer already running.
+  Default 0, as for the selection file.
 
 Answers `200` with the request's status (below), or `400` for a body that
 is not well formed or names no catalog model revision. Unknown fields are

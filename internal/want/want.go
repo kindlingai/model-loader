@@ -21,7 +21,8 @@ type Want struct {
 	// nothing to fetch, but their consumer checksums still apply.
 	Pieces []catalog.Pieces
 	// Priority is the highest priority of the requests that want it;
-	// its transfers ask for slots at it.
+	// models start in its order. Each file's transfers ask for slots at
+	// the highest priority of the requests that need that file.
 	Priority int
 }
 

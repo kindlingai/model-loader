@@ -1,0 +1,15 @@
+# Changelog
+
+## [0.1.11](https://github.com/kindlingai/model-loader/compare/v0.1.10...v0.1.11) (2026-11-30)
+
+
+### Features
+
+* serve another node's segments through a node that reaches it on a faster link ([#48](https://github.com/kindlingai/model-loader/issues/48)) ([#51](https://github.com/kindlingai/model-loader/issues/51)) ([7b9a423](https://github.com/kindlingai/model-loader/commit/7b9a4232d40bda2bc1f61d37c619025ce48fe5a0))
+
+
+### Bug Fixes
+
+* drop connections to a peer that went away and refetch from the current sources ([#60](https://github.com/kindlingai/model-loader/issues/60)) ([07a6492](https://github.com/kindlingai/model-loader/commit/07a649232c012cbc5354b5f09acec05bd57e81ca))
+* fetch a request's files ahead of the selection's, even mid-pass ([#61](https://github.com/kindlingai/model-loader/issues/61)) ([0e9e112](https://github.com/kindlingai/model-loader/commit/0e9e1121a9f118dafac8bea681e5bc995931d0ed))
+* hash in file order as segments stream in ([#52](https://github.com/kindlingai/model-loader/issues/52)) ([#53](https://github.com/kindlingai/model-loader/issues/53)) ([e6a3958](https://github.com/kindlingai/model-loader/commit/e6a39583ef615ce7f23cfdda9de77dee7749c5d1))

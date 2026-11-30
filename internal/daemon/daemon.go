@@ -53,8 +53,8 @@ type Config struct {
 	// that fails to parse leaves Selection unchanged.
 	SelectionPath string
 
-	// Peers talks to other nodes' HTTP APIs. Defaults to a PeerClient
-	// wrapping http.DefaultClient.
+	// Peers talks to other nodes' HTTP APIs. Defaults to
+	// transfer.NewPeerClient(nil).
 	Peers *transfer.PeerClient
 
 	// MaxConcurrentTransfers bounds simultaneous segment transfers across
@@ -453,13 +453,16 @@ func (d *Daemon) reconcileModel(ctx context.Context, w want.Want) error {
 	// it needs itself the same way it does for a peer: from the origin, one
 	// fetch per segment however many ask.
 	pull := d.IsWANEligible() && lazy(manifest)
-	var srcs *sources
-	if !pull {
+	discover := func() *sources {
 		peers, err := d.cfg.Discoverer.Peers(ctx)
 		if err != nil {
 			peers = nil // a discovery hiccup shouldn't block falling back to WAN.
 		}
-		srcs = d.buildSources(ctx, m, manifest, peers)
+		return d.buildSources(ctx, m, manifest, peers)
+	}
+	var srcs *sources
+	if !pull {
+		srcs = discover()
 	}
 
 	// Transfers this pass makes ask for slots at the want's priority, here
@@ -475,9 +478,10 @@ func (d *Daemon) reconcileModel(ctx context.Context, w want.Want) error {
 	slots := make(chan struct{}, files)
 	var (
 		wg           sync.WaitGroup
-		mu           sync.Mutex // guards errs and lastProgress
+		mu           sync.Mutex // guards errs, lastProgress and stale
 		errs         []error
 		lastProgress = time.Now()
+		stale        bool // a file failed since srcs was found
 	)
 	twins := sync.OnceValue(d.twins) // see dedup.go; read when first needed
 	for _, fm := range manifest.Files {
@@ -486,6 +490,16 @@ func (d *Daemon) reconcileModel(ctx context.Context, w want.Want) error {
 			continue
 		}
 		slots <- struct{}{}
+		mu.Lock()
+		rediscover := stale && !pull
+		stale = false
+		mu.Unlock()
+		if rediscover {
+			// A source may be gone, a root rescheduled to a new address
+			// say: fetch the files left from those there now (#58).
+			srcs = discover()
+		}
+		srcs := srcs
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -511,8 +525,16 @@ func (d *Daemon) reconcileModel(ctx context.Context, w want.Want) error {
 			if err != nil {
 				// Go on with the other files: one bad piece (a consumer
 				// checksum that does not match, say) must not hold back
-				// every other request for the model.
-				errs = append(errs, fmt.Errorf("fetch %s: %w", fm.Path, err))
+				// every other request for the model. Say so now, not
+				// once every file of a release was tried.
+				err = fmt.Errorf("fetch %s: %w", fm.Path, err)
+				log.Printf("model-loader: %s@%s: %v", m.Name, m.Revision, err)
+				errs = append(errs, err)
+				stale = true
+				ms := progress(w, manifest, need, rs, server.StateDownloading)
+				ms.Error = err.Error()
+				d.setStatus(ms)
+				lastProgress = time.Now()
 				return
 			}
 			// Progress is worked out over every needed segment: at most

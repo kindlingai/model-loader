@@ -47,9 +47,7 @@ func (d *Daemon) withRequests(sel *catalog.Selection) (*catalog.Selection, map[s
 
 // sortByPriority sets each want's priority to its highest request
 // priority and orders wants by it, highest first, keeping catalog order
-// among equals. The order is the order models start in; the priority is
-// what their transfers ask the node's transfer limit for, so a waiting
-// transfer of a higher one is admitted first.
+// among equals. The order is the order models start in.
 func sortByPriority(wants []want.Want, prio map[string]int) {
 	if len(prio) == 0 {
 		return
@@ -58,6 +56,41 @@ func sortByPriority(wants []want.Want, prio map[string]int) {
 		wants[i].Priority = prio[want.Key(wants[i].Model.Name, wants[i].Model.Revision)]
 	}
 	sort.SliceStable(wants, func(i, j int) bool { return wants[i].Priority > wants[j].Priority })
+}
+
+// fileJob is a file a reconcile pass fetches, what it needs of it, and
+// the priority its transfers ask for slots at.
+type fileJob struct {
+	fm   store.FileManifest
+	fn   *want.FileNeed
+	prio int
+}
+
+// filePriorities returns, for each file of m's manifest mf that a request
+// needs, the highest priority of the requests that need it. A file no
+// request needs has the selection file's priority, 0. So the files a
+// request asks for are fetched ahead of the rest of a model the selection
+// wants, rather than at the same priority in manifest order (#59).
+func (d *Daemon) filePriorities(m catalog.Model, mf *store.Manifest) map[string]int {
+	if d.cfg.Requests == nil {
+		return nil
+	}
+	prio := make(map[string]int)
+	for _, r := range d.cfg.Requests.List() {
+		if !r.Names(m) {
+			continue
+		}
+		need, err := d.resolveRequest(r, m, mf)
+		if err != nil {
+			continue // its pieces that resolve go at 0; requestStatus reports it.
+		}
+		for path := range need.Files {
+			if p, ok := prio[path]; !ok || r.Priority > p {
+				prio[path] = r.Priority
+			}
+		}
+	}
+	return prio
 }
 
 // Kick records that what the node wants changed, and starts a reconcile

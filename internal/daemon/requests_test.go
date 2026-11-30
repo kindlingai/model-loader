@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -537,5 +538,104 @@ func TestPullThroughPriority(t *testing.T) {
 	wg.Wait()
 	if len(order) != 2 || order[0] != "bytes=20-29" {
 		t.Fatalf("origin fetches in order %v, want the priority-10 range first", order)
+	}
+}
+
+// priorityNode is a peer that wants all of glm@r1 by its selection, from
+// a root that lists big.bin (segments segments of 10 bytes) before
+// config.json and holds each of big.bin's blob requests for delay. served
+// lists the file of each blob request the root answered, in order.
+func priorityNode(t *testing.T, segments int, delay time.Duration) (d *Daemon, served func() []string) {
+	t.Helper()
+	files := map[string][]byte{"big.bin": pattern(10*segments, 'b'), "config.json": pattern(15, 'c')}
+	rootStore, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedFiles(t, rootStore, "glm", 10, files, "big.bin", "config.json")
+	srv := server.New(rootStore, fakeStatus{server.StatusResponse{NodeID: "nas", Roles: []string{"root"}}})
+	var mu sync.Mutex
+	var paths []string
+	root := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := strings.CutPrefix(r.URL.Path, "/blob/glm/r1/"); ok {
+			if p == "big.bin" {
+				time.Sleep(delay)
+			}
+			mu.Lock()
+			paths = append(paths, p)
+			mu.Unlock()
+		}
+		srv.ServeHTTP(w, r)
+	}))
+	t.Cleanup(root.Close)
+
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs, err := request.Open(dir + "/requests")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d = New(Config{
+		NodeID: "spark", Roles: []string{"peer"}, Store: st,
+		Catalog:   &catalog.Catalog{Models: []catalog.Model{{Name: "glm", Revision: "r1", Source: catalog.Source{Type: catalog.SourceHTTP, URL: "http://unused.invalid"}}}},
+		Selection: allSelection(), Sources: source.New(nil, ""),
+		Discoverer: discovery.NewStatic([]string{root.Listener.Addr().String()}),
+		Requests:   reqs, MaxConcurrentTransfers: 2,
+	})
+	return d, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(paths)
+	}
+}
+
+var configRequest = request.Request{Name: "meta", Priority: 10, Pieces: catalog.Pieces{Model: "glm", Include: []string{"config.json"}}}
+
+// The files a request needs come before the rest of a model the selection
+// wants, whatever the manifest's order (#59).
+func TestRequestFilesBeforeSelection(t *testing.T) {
+	d, served := priorityNode(t, 20, 0)
+	if _, err := d.PutRequest(configRequest); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := served(); len(got) != 22 || got[0] != "config.json" || got[1] != "config.json" {
+		t.Fatalf("root served %v, want config.json's 2 segments first", got)
+	}
+}
+
+// A request made while the selection's download of the model is under way
+// takes the next free transfer slot, rather than waiting for the files
+// queued before it (#59).
+func TestRequestDuringPassTakesNextSlot(t *testing.T) {
+	d, served := priorityNode(t, 100, 20*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan struct{})
+	go func() {
+		d.Run(ctx, time.Hour, nil)
+		close(ran)
+	}()
+	defer func() {
+		cancel()
+		<-ran
+	}()
+	for len(served()) == 0 {
+		time.Sleep(5 * time.Millisecond) // big.bin under way
+	}
+	if _, err := d.PutRequest(configRequest); err != nil {
+		t.Fatal(err)
+	}
+	wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer wcancel()
+	if st, _ := d.WaitRequest(wctx, "meta"); st.State != server.StateReady {
+		t.Fatalf("request: %s (%s), want ready", st.State, st.Error)
+	}
+	if got := served(); len(got) >= 100 {
+		t.Fatalf("request ready only after all %d of big.bin's segments: %v", len(got)-2, got)
 	}
 }

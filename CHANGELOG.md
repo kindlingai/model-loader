@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.13](https://github.com/kindlingai/model-loader/compare/v0.1.12...v0.1.13) (2026-12-03)
+
+
+### Features
+
+* **transfer:** opt-in node-wide caps on origin and peer read rates ([#65](https://github.com/kindlingai/model-loader/issues/65)) ([b90cd2c](https://github.com/kindlingai/model-loader/commit/b90cd2cf900807125635ea8a8214ce62dc84bb3d))
+
 ## [0.1.12](https://github.com/kindlingai/model-loader/compare/v0.1.11...v0.1.12) (2026-12-03)
 
 

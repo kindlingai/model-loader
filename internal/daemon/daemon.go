@@ -74,6 +74,11 @@ type Config struct {
 	// defaultPullWorkers.
 	PullWorkers int
 
+	// OriginRate and PeerRate cap, in bytes per second, what this node reads
+	// from origins (Hugging Face, an HTTP source) and from other nodes, each
+	// across every transfer. 0 is no cap.
+	OriginRate, PeerRate int64
+
 	// SegmentSize is the segment size of manifests a root publishes for
 	// pull-through. Defaults to store.DefaultSegmentSize; tests set it
 	// small.
@@ -137,6 +142,8 @@ type Daemon struct {
 	pullFlush   *transfer.Limiter // pull-through syncs to the store
 	pullReorder *transfer.Reorder // pull-through runs waiting for their file's whole-file hash
 	pullStats   transfer.Stats    // where pull-through transfers spend their time
+	originRate  *transfer.Rate    // bytes read from origins; nil is no cap
+	peerRate    *transfer.Rate    // bytes read from other nodes; nil is no cap
 
 	relayMu sync.Mutex
 	relayed map[string]cachedRelayed // see relayedAt
@@ -170,6 +177,8 @@ func New(cfg Config) *Daemon {
 		pullLimit:   transfer.NewLimiter(cfg.PullWorkers),
 		pullFlush:   transfer.NewLimiter(cfg.PullWorkers),
 		pullReorder: transfer.NewReorder(reorderBytes),
+		originRate:  transfer.NewRate(cfg.OriginRate),
+		peerRate:    transfer.NewRate(cfg.PeerRate),
 		relayed:     make(map[string]cachedRelayed),
 	}
 }

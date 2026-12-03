@@ -32,6 +32,9 @@ type Fetcher interface {
 type WANFetcher struct {
 	Source source.Source
 	Model  catalog.Model
+	// Rate, if set, caps the bytes per second read from the origin, across
+	// every transfer that shares it.
+	Rate *Rate
 }
 
 // Open reads from the model's origin. What it returns claims
@@ -41,7 +44,7 @@ func (w WANFetcher) Open(ctx context.Context, path string, offset, length int64)
 	if err != nil {
 		return nil, err
 	}
-	return claimed{ReadCloser: rc, origin: true}, nil
+	return claimed{ReadCloser: w.Rate.Reader(ctx, rc), origin: true}, nil
 }
 
 // claimed is a reader with a source's claims about the segments it reads:
@@ -61,16 +64,23 @@ type PeerFetcher struct {
 	Client          *PeerClient
 	Addr            string
 	Model, Revision string
+	// Rate, if set, caps the bytes per second read from peers, across every
+	// transfer that shares it.
+	Rate *Rate
 }
 
 func (p PeerFetcher) Open(ctx context.Context, path string, offset, length int64) (io.ReadCloser, error) {
-	return p.Client.OpenBlob(ctx, p.Addr, p.Model, p.Revision, path, offset, length, nil)
+	return p.OpenChecked(ctx, path, offset, length, nil)
 }
 
 // OpenChecked asks the peer for the range, passing checks for it to verify
 // first (a root fetching the range from its origin does).
 func (p PeerFetcher) OpenChecked(ctx context.Context, path string, offset, length int64, checks []store.RangeCheck) (io.ReadCloser, error) {
-	return p.Client.OpenBlob(ctx, p.Addr, p.Model, p.Revision, path, offset, length, checks)
+	rc, err := p.Client.OpenBlob(ctx, p.Addr, p.Model, p.Revision, path, offset, length, checks)
+	if err != nil {
+		return nil, err
+	}
+	return p.Rate.Reader(ctx, rc), nil
 }
 
 // Options tunes FetchFile. The zero value fetches every segment, trying

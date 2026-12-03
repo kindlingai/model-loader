@@ -101,7 +101,7 @@ func (d *Daemon) buildSources(ctx context.Context, m catalog.Model, manifest *st
 	for k, p := range peers {
 		s.link[k] = p.Link
 		s.fetchers = append(s.fetchers, transfer.PeerFetcher{
-			Client: d.cfg.Peers, Addr: p.Addr, Model: m.Name, Revision: m.Revision,
+			Client: d.cfg.Peers, Addr: p.Addr, Model: m.Name, Revision: m.Revision, Rate: d.peerRate,
 		})
 		wg.Add(1)
 		go func() {
@@ -133,7 +133,7 @@ func (d *Daemon) buildSources(ctx context.Context, m catalog.Model, manifest *st
 	wg.Wait()
 	if d.IsWANEligible() {
 		if src, err := d.cfg.Sources.For(m); err == nil {
-			s.fetchers = append(s.fetchers, transfer.WANFetcher{Source: src, Model: atCommit(m, manifest)})
+			s.fetchers = append(s.fetchers, transfer.WANFetcher{Source: src, Model: atCommit(m, manifest), Rate: d.originRate})
 		}
 	}
 	return s

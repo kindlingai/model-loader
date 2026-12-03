@@ -33,6 +33,8 @@ services:
       MODEL_LOADER_MENTAT_PREFER_TAGS: ${MODEL_LOADER_MENTAT_PREFER_TAGS:-}
       MODEL_LOADER_SELECTION: ${MODEL_LOADER_SELECTION:-}
       MODEL_LOADER_DISK_BUDGET: ${MODEL_LOADER_DISK_BUDGET:-}
+      MODEL_LOADER_ORIGIN_RATE: ${MODEL_LOADER_ORIGIN_RATE:-}
+      MODEL_LOADER_PEER_RATE: ${MODEL_LOADER_PEER_RATE:-}
       MODEL_LOADER_NODE_ID: ${MODEL_LOADER_NODE_ID:-}
       MODEL_LOADER_PORT: ${MODEL_LOADER_PORT:-7762}
       # Hugging Face token for gated or private repos; only a root uses it.
@@ -52,6 +54,8 @@ services:
         -mentat-prefer-tags="$$MODEL_LOADER_MENTAT_PREFER_TAGS"
         -peers="$$MODEL_LOADER_PEERS"
         -disk-budget="$$MODEL_LOADER_DISK_BUDGET"
+        -origin-rate="$$MODEL_LOADER_ORIGIN_RATE"
+        -peer-rate="$$MODEL_LOADER_PEER_RATE"
         -node-id="$$MODEL_LOADER_NODE_ID"
     volumes:
       - ./catalog.yaml:/etc/model-loader/catalog.yaml:ro

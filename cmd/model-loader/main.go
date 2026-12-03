@@ -63,15 +63,18 @@ type config struct {
 	mentatPort    int
 	mentatPrefer  string
 
-	reconcileInterval time.Duration
-	maxConcurrent     int
-	pullWorkers       int
-	originHTTP2       bool
-	verifyOnStart     bool
-	localListen       string
-	diskBudget        string
-	dedup             string
-	relay             string
+	reconcileInterval  time.Duration
+	maxConcurrent      int
+	pullWorkers        int
+	originRate         string
+	peerRate           string
+	originBps, peerBps int64 // originRate and peerRate parsed
+	originHTTP2        bool
+	verifyOnStart      bool
+	localListen        string
+	diskBudget         string
+	dedup              string
+	relay              string
 }
 
 func parseFlags(args []string) (*config, error) {
@@ -93,6 +96,8 @@ func parseFlags(args []string) (*config, error) {
 	fs.DurationVar(&cfg.reconcileInterval, "reconcile-interval", 30*time.Second, "how often to re-check the catalog against local disk")
 	fs.IntVar(&cfg.maxConcurrent, "max-concurrent-transfers", 2, "maximum simultaneous segment transfers")
 	fs.IntVar(&cfg.pullWorkers, "pull-workers", 4, "root only: maximum segments fetched from origins at once, for peers and for this node's own selection")
+	fs.StringVar(&cfg.originRate, "origin-rate", "", "most bytes per second this node reads from origins (Hugging Face, an HTTP source), across every transfer, as bytes with an optional K, M or G suffix (50M is 50 MiB/s). Empty or 0: no cap")
+	fs.StringVar(&cfg.peerRate, "peer-rate", "", "most bytes per second this node reads from other nodes, across every transfer, in the form of -origin-rate. Empty or 0: no cap")
 	fs.BoolVar(&cfg.originHTTP2, "origin-http2", false, "root only: let origin fetches negotiate HTTP/2, which carries every range to one host on one connection; default HTTP/1.1, a connection per range in flight")
 	fs.BoolVar(&cfg.verifyOnStart, "verify-on-start", false, "re-hash every held segment of each model once at start, and fetch again any that no longer match")
 	fs.StringVar(&cfg.diskBudget, "disk-budget", "", "most the store may hold, as bytes (500G, 2T) or a percentage of its filesystem (80%); fetches evict unwanted segments the fleet keeps copies of to stay under it. Empty: no budget, nothing evicted")
@@ -129,6 +134,13 @@ func parseFlags(args []string) (*config, error) {
 		// Anything that reaches the port could pin and release pieces.
 		errs = append(errs, fmt.Errorf("-local-listen %s: a TCP local API needs %s set", cfg.localListen, localTokenEnv))
 	}
+	var err error
+	if cfg.originBps, err = store.ParseBytes(cfg.originRate); err != nil {
+		errs = append(errs, fmt.Errorf("-origin-rate: %w", err))
+	}
+	if cfg.peerBps, err = store.ParseBytes(cfg.peerRate); err != nil {
+		errs = append(errs, fmt.Errorf("-peer-rate: %w", err))
+	}
 	if cfg.dedup != "off" && cfg.dedup != "copy" {
 		errs = append(errs, fmt.Errorf("-dedup: must be off or copy (got %q)", cfg.dedup))
 	}
@@ -141,6 +153,14 @@ func parseFlags(args []string) (*config, error) {
 		errs = append(errs, errors.New("-k8s-service is required when -discovery=k8s"))
 	}
 	return cfg, errors.Join(errs...)
+}
+
+// rateLabel formats a cap in bytes per second for the log; 0 is no cap.
+func rateLabel(bps int64) string {
+	if bps <= 0 {
+		return "uncapped"
+	}
+	return fmt.Sprintf("%.1f MiB/s", float64(bps)/(1<<20))
 }
 
 func parseRoles(mode string) ([]string, error) {
@@ -234,6 +254,8 @@ func run(args []string) error {
 		Discoverer:             disc,
 		MaxConcurrentTransfers: cfg.maxConcurrent,
 		PullWorkers:            cfg.pullWorkers,
+		OriginRate:             cfg.originBps,
+		PeerRate:               cfg.peerBps,
 		VerifyOnStart:          cfg.verifyOnStart,
 		Requests:               reqs,
 		DiskBudget:             budget,
@@ -264,6 +286,9 @@ func run(args []string) error {
 	errCh := make(chan error, 2)
 	go func() {
 		log.Printf("model-loader %s: node %q (%s) serving on %s", version, nodeID, strings.Join(roles, "+"), ln.Addr())
+		if cfg.originBps > 0 || cfg.peerBps > 0 {
+			log.Printf("model-loader: read caps: origin %s, peers %s", rateLabel(cfg.originBps), rateLabel(cfg.peerBps))
+		}
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http server: %w", err)
 			return

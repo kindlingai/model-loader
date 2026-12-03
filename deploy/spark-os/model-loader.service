@@ -53,6 +53,8 @@ ExecStart=/bin/sh -c '\
     -mentat-prefer-tags="$${MODEL_LOADER_MENTAT_PREFER_TAGS-connectx}" \
     -peers="$${MODEL_LOADER_PEERS:-}" \
     -disk-budget="$${MODEL_LOADER_DISK_BUDGET:-}" \
+    -origin-rate="$${MODEL_LOADER_ORIGIN_RATE:-}" \
+    -peer-rate="$${MODEL_LOADER_PEER_RATE:-}" \
     -node-id="$${MODEL_LOADER_NODE_ID:-}" \
 '
 Restart=always

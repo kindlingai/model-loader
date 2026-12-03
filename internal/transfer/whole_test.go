@@ -123,3 +123,35 @@ func TestFinishFileUsesInStreamHash(t *testing.T) {
 		t.Fatal("file not complete")
 	}
 }
+
+// Runs that land ahead of the hash hold memory only while Reorder has
+// room for them, however many land at once, and give all of it back.
+func TestReorderBoundsRunsAhead(t *testing.T) {
+	const runs, run = 64, 4
+	content := make([]byte, runs*run)
+	for i := range content {
+		content[i] = byte(i)
+	}
+	fm := buildManifestFile("a.bin", content, run)
+	reorder := NewReorder(3 * run) // room for three runs
+	w := wholeFor(t.Name(), fm)
+	var held []*wholeRun
+	kept, buffered := 0, int64(0)
+	for i := 1; i < runs; i++ { // segment 0 never starts: every run is ahead
+		r := w.begin(i, 1, run, reorder, &Stats{})
+		held = append(held, r)
+		if r.buf != nil {
+			kept++
+			buffered += int64(cap(*r.buf))
+		}
+	}
+	if kept != 3 || buffered != 3*run {
+		t.Fatalf("%d runs kept %d bytes of %d runs ahead, want 3 runs and %d bytes", kept, buffered, runs-1, 3*run)
+	}
+	for _, r := range held {
+		r.done(false)
+	}
+	if reorder.free != 3*run {
+		t.Fatalf("reorder has %d bytes free after every run ended, want %d", reorder.free, 3*run)
+	}
+}

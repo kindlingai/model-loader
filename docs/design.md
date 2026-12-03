@@ -445,6 +445,41 @@ with the twin's at the same segment size.
 
 The default, `-dedup=off`, fetches every file.
 
+### Bandwidth caps
+
+Two optional, node-wide caps, in bytes per second, each off by default
+(empty or `0`):
+
+- `-origin-rate` caps what the node reads from origins (Hugging Face, an
+  HTTP source): a root's pull-through and its own selection, together.
+- `-peer-rate` caps what the node reads from other nodes when it copies
+  from them, a root's reads from LAN holders included. It does not cap what
+  a node serves, or what a relaying node passes on (`-relay`).
+
+The value is a byte count with an optional `K`, `M` or `G` suffix, powers
+of 1024: `-origin-rate=50M` is 50 MiB/s. A cap is shared by every transfer
+on the node, not given to each: it is a token bucket that holds at most one
+copy buffer (1 MiB) of unused allowance, so an idle node can start with a
+1 MiB burst and no more. A transfer reads, then waits until what it read is
+paid for; transfers overdraw the bucket in turn, so they wait for the bytes
+ahead of theirs and share the rate about equally. The wait is on the read
+path, before the data is hashed or written, so the hash and the in-order
+whole-file hash see the same bytes in the same order; and because the
+transfer stops reading, TCP slows the sender instead of the node buffering.
+A transfer waiting for the pace ends when its context does: a peer's
+pull-through, once started, runs on after that peer goes away, as before.
+
+- Wait counts as read time in the once-a-minute pull-through log line, and
+  the line says `origin cap N MiB/s` while `-origin-rate` is set. At start
+  the node logs both caps.
+- A segment fetch has `pullTimeout` (10 minutes) from when it has a slot. A
+  cap so low that a 64 MiB segment cannot arrive in that time, shared by
+  every transfer in flight (`-pull-workers` of them), fails them: keep
+  `-origin-rate` above about `-pull-workers` x 64 MiB / 600 s, 1.7 MiB/s
+  for 16 workers.
+- The caps are on bytes as the node reads them; a transfer may have one
+  read (up to 1 MiB) in hand ahead of the pace.
+
 ### Disk budget and eviction
 
 GLM-5.3 and GLM-5.3-Flash together are close to the SSD size of a box.

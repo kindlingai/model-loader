@@ -27,7 +27,11 @@ func (d *Daemon) logPullStats(ctx context.Context, period time.Duration) {
 		case <-t.C:
 		}
 		if s := d.pullStats.Take(); s.Transfers > 0 {
-			log.Print(formatPullStats(s, period))
+			line := formatPullStats(s, period)
+			if c := d.originRate.BytesPerSecond(); c > 0 {
+				line += fmt.Sprintf("; origin cap %.1f MiB/s", float64(c)/(1<<20))
+			}
+			log.Print(line)
 		}
 	}
 }

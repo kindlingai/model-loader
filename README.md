@@ -44,6 +44,14 @@ Core packages, CLI, and all three deploy targets (k8s, docker compose,
 spark-os) are in place and tested. Not yet run against a real model catalog
 end-to-end.
 
+## Bandwidth caps
+
+Off by default. `-origin-rate` caps what the node reads from origins
+(Hugging Face) and `-peer-rate` what it copies from other nodes, in bytes
+per second across every transfer on the node, with an optional `K`, `M` or
+`G` suffix (`-origin-rate=50M` is 50 MiB/s). See
+[docs/design.md](docs/design.md#bandwidth-caps).
+
 ## Releases
 
 Releases are automated with `release-please` (`release-please-config.json`,

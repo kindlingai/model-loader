@@ -249,3 +249,22 @@ func TestParseFlagsRelay(t *testing.T) {
 		t.Fatal("-relay s.lan accepted")
 	}
 }
+
+func TestParseFlagsRates(t *testing.T) {
+	base := []string{"-mode=root", "-catalog=/tmp/catalog.yaml"}
+	cfg, err := parseFlags(append(base, "-origin-rate=50M", "-peer-rate=1.5MiB"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.originBps != 50<<20 || cfg.peerBps != 3<<19 {
+		t.Fatalf("rates %d, %d, want %d, %d", cfg.originBps, cfg.peerBps, 50<<20, 3<<19)
+	}
+	if cfg, err = parseFlags(base); err != nil || cfg.originBps != 0 || cfg.peerBps != 0 {
+		t.Fatalf("default rates %d, %d, %v, want no cap", cfg.originBps, cfg.peerBps, err)
+	}
+	for _, bad := range []string{"-origin-rate=fast", "-peer-rate=-5M"} {
+		if _, err := parseFlags(append(base, bad)); err == nil {
+			t.Errorf("%s: expected an error", bad)
+		}
+	}
+}

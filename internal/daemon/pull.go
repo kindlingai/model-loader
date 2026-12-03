@@ -340,7 +340,7 @@ func atCommit(m catalog.Model, mf *store.Manifest) catalog.Model {
 func (d *Daemon) originSources(m catalog.Model) *sources {
 	s := &sources{holdersOnly: true}
 	if src, err := d.cfg.Sources.For(m); err == nil {
-		s.fetchers = append(s.fetchers, transfer.WANFetcher{Source: src, Model: m})
+		s.fetchers = append(s.fetchers, transfer.WANFetcher{Source: src, Model: m, Rate: d.originRate})
 	}
 	return s
 }

@@ -219,6 +219,21 @@ func ParseBudget(s, dir string) (int64, error) {
 		total := float64(st.Blocks) * float64(st.Bsize)
 		return int64(total * p / 100), nil
 	}
+	n, err := ParseBytes(s)
+	if err != nil {
+		return 0, fmt.Errorf("disk budget %q: want bytes (such as 500G) or a percentage (such as 80%%)", s)
+	}
+	return n, nil
+}
+
+// ParseBytes parses a byte count: a number with an optional K, M, G or T
+// suffix (powers of 1024, with or without a trailing B or iB), such as
+// 500G or 1.5M. An empty string is 0.
+func ParseBytes(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, nil
+	}
 	num := strings.TrimSuffix(strings.TrimSuffix(strings.ToUpper(s), "B"), "I")
 	mult := int64(1)
 	if n := len(num); n > 0 {
@@ -229,7 +244,7 @@ func ParseBudget(s, dir string) (int64, error) {
 	}
 	v, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
 	if err != nil || v < 0 || v*float64(mult) >= math.MaxInt64 {
-		return 0, fmt.Errorf("disk budget %q: want bytes (such as 500G) or a percentage (such as 80%%)", s)
+		return 0, fmt.Errorf("%q is not a byte count (such as 500G)", s)
 	}
 	return int64(v * float64(mult)), nil
 }

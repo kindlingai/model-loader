@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.12](https://github.com/kindlingai/model-loader/compare/v0.1.11...v0.1.12) (2026-12-03)
+
+
+### Bug Fixes
+
+* **transfer:** bound the reorder buffer and fetch a file in order ([#63](https://github.com/kindlingai/model-loader/issues/63)) ([660fc5f](https://github.com/kindlingai/model-loader/commit/660fc5fd25adaff44dce72f33f2849122dacbc8f))
+
 ## [0.1.11](https://github.com/kindlingai/model-loader/compare/v0.1.10...v0.1.11) (2026-11-30)
 
 

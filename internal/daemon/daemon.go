@@ -154,24 +154,22 @@ func New(cfg Config) *Daemon {
 		cfg.PullWorkers = defaultPullWorkers
 	}
 	return &Daemon{
-		cfg:        cfg,
-		limit:      transfer.NewLimiter(cfg.MaxConcurrentTransfers),
-		availSlots: make(chan struct{}, availabilityQueries),
-		kick:       make(chan struct{}, 1),
-		reserved:   make(map[string]*reservation),
-		serving:    make(map[string]int),
-		change:     make(chan struct{}),
-		statuses:   make(map[string]server.ModelStatus),
-		verified:   make(map[string]bool),
-		reused:     make(map[string]int64),
-		states:     make(map[string]*store.RevisionState),
-		pulls:      make(map[string]*pullCall),
-		pullSrcs:   make(map[string]cachedSources),
-		pullLimit:  transfer.NewLimiter(cfg.PullWorkers),
-		pullFlush:  transfer.NewLimiter(cfg.PullWorkers),
-		// Room for one run per pull slot to land ahead of the file's
-		// whole-file hash (#52).
-		pullReorder: transfer.NewReorder(int64(cfg.PullWorkers) * store.DefaultSegmentSize),
+		cfg:         cfg,
+		limit:       transfer.NewLimiter(cfg.MaxConcurrentTransfers),
+		availSlots:  make(chan struct{}, availabilityQueries),
+		kick:        make(chan struct{}, 1),
+		reserved:    make(map[string]*reservation),
+		serving:     make(map[string]int),
+		change:      make(chan struct{}),
+		statuses:    make(map[string]server.ModelStatus),
+		verified:    make(map[string]bool),
+		reused:      make(map[string]int64),
+		states:      make(map[string]*store.RevisionState),
+		pulls:       make(map[string]*pullCall),
+		pullSrcs:    make(map[string]cachedSources),
+		pullLimit:   transfer.NewLimiter(cfg.PullWorkers),
+		pullFlush:   transfer.NewLimiter(cfg.PullWorkers),
+		pullReorder: transfer.NewReorder(reorderBytes),
 		relayed:     make(map[string]cachedRelayed),
 	}
 }
@@ -523,6 +521,7 @@ func (d *Daemon) reconcileModel(ctx context.Context, w want.Want, updates <-chan
 	// through.
 	fetch := func(js []fileJob) {
 		slots := make(chan struct{}, files)
+		workers := chunkWorkers(d.cfg.PullWorkers, len(js))
 		var wg sync.WaitGroup
 		for _, j := range js {
 			slots <- struct{}{}
@@ -560,7 +559,7 @@ func (d *Daemon) reconcileModel(ctx context.Context, w want.Want, updates <-chan
 				switch {
 				case reused || err != nil:
 				case pull:
-					err = d.pullFile(ctx, m, manifest, fm, fn.Segments, fn.Checks)
+					err = d.pullFile(ctx, m, manifest, fm, fn.Segments, fn.Checks, workers)
 				default:
 					err = transfer.FetchFile(ctx, d.cfg.Store, m.Name, m.Revision, fm, rs, s.fetchers, transfer.Options{
 						Need: fn.Segments, Order: s.order(fm), Limit: d.limit, Priority: j.prio, Checks: fn.Checks,

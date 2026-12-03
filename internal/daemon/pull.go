@@ -250,22 +250,23 @@ func (d *Daemon) Pull(ctx context.Context, name, revision, path string, start, e
 		return err
 	}
 	defer release()
-	return d.pullFile(ctx, m, mf, fm, segs, used)
+	return d.pullFile(ctx, m, mf, fm, segs, used, d.cfg.PullWorkers)
 }
 
 // pullFile fetches the segments of fm that segs marks and this node does
 // not hold, from a LAN node that holds them if there is one, else from the
 // origin. Then it applies checks and completes the file if it is whole. A
 // check or whole-file check that fails drops what it covers; that is
-// fetched once more before pullFile gives up.
-func (d *Daemon) pullFile(ctx context.Context, m catalog.Model, mf *store.Manifest, fm store.FileManifest, segs []bool, checks []store.RangeCheck) error {
+// fetched once more before pullFile gives up. It fetches at most workers
+// chunks of the file at once.
+func (d *Daemon) pullFile(ctx context.Context, m catalog.Model, mf *store.Manifest, fm store.FileManifest, segs []bool, checks []store.RangeCheck, workers int) error {
 	rs, err := d.revState(mf)
 	if err != nil {
 		return err
 	}
 	srcs := d.pullSources(ctx, m, mf)
 	for attempt := 0; ; attempt++ {
-		if err := d.pullSegments(ctx, m, fm, rs, segs, srcs); err != nil {
+		if err := d.pullSegments(ctx, m, fm, rs, segs, srcs, workers); err != nil {
 			return err
 		}
 		f, err := d.cfg.Store.EnsureFile(m.Name, m.Revision, fm)
@@ -344,16 +345,35 @@ func (d *Daemon) originSources(m catalog.Model) *sources {
 	return s
 }
 
+// reorderBytes is how much memory the runs of a root's pull-through that
+// land ahead of their file's in-order whole-file hash may hold in all
+// (see transfer.Reorder): four 64 MiB runs, what the default
+// -pull-workers gave before. It does not grow with -pull-workers: sixteen
+// workers made it 1 GiB, and with the Go heap's slack a 2 GiB root was
+// killed for memory. A run that finds no room is not hashed as it streams;
+// the whole-file check reads it back from the store.
+const reorderBytes = 4 * store.DefaultSegmentSize
+
+// chunkWorkers is how many chunks of one file a root fetches at once while
+// it fetches files files at a time, within its slots pull slots. A model
+// of as many files as slots keeps every slot busy with one chunk of each
+// file, and a file's chunks then arrive in order, so its whole-file hash
+// is taken as they stream in and nothing waits in memory for its turn. A
+// model of fewer files shares the slots out among them.
+func chunkWorkers(slots, files int) int {
+	return max(1, slots/max(1, min(files, slots)))
+}
+
 // pullSegments fetches the segments segs marks that rs does not hold:
 // one fetch per segment however many callers want it, at most
-// Config.PullWorkers of this call's chunks in flight, and at most that
+// workers of this call's chunks in flight, and at most Config.PullWorkers
 // many across the node (pullLimit). Each segment a call fetches is
 // claimed first (see claimSegments); segments another call is fetching
 // are waited for, not fetched again. A call's claimed segments of one
 // chunk go as one fetch, in as few ranges as the sources allow (see
 // transfer.FetchFile), so callers wanting disjoint segments of one chunk
 // fetch them in parallel.
-func (d *Daemon) pullSegments(ctx context.Context, m catalog.Model, fm store.FileManifest, rs *store.RevisionState, segs []bool, srcs *sources) error {
+func (d *Daemon) pullSegments(ctx context.Context, m catalog.Model, fm store.FileManifest, rs *store.RevisionState, segs []bool, srcs *sources, workers int) error {
 	file := claimKey(m, fm)
 	// Each round fetches what this call claimed and waits for the rest.
 	// What another call failed to fetch is claimed by this one next
@@ -364,7 +384,7 @@ func (d *Daemon) pullSegments(ctx context.Context, m catalog.Model, fm store.Fil
 			return nil
 		}
 		if mine != nil {
-			err := d.fetchClaimed(ctx, m, fm, rs, mine, srcs)
+			err := d.fetchClaimed(ctx, m, fm, rs, mine, srcs, workers)
 			d.releaseSegments(file, mine)
 			if err != nil {
 				return err
@@ -439,13 +459,13 @@ func (d *Daemon) releaseSegments(file string, mine []bool) {
 }
 
 // fetchClaimed fetches the segments mine marks, a chunk at a time, at
-// most Config.PullWorkers chunks at once.
-func (d *Daemon) fetchClaimed(ctx context.Context, m catalog.Model, fm store.FileManifest, rs *store.RevisionState, mine []bool, srcs *sources) error {
+// most workers chunks at once.
+func (d *Daemon) fetchClaimed(ctx context.Context, m catalog.Model, fm store.FileManifest, rs *store.RevisionState, mine []bool, srcs *sources, workers int) error {
 	queue := make(chan []bool)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var errs []error
-	for range d.cfg.PullWorkers {
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

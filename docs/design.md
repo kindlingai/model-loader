@@ -181,8 +181,11 @@ origin, stores them, and serves them.
 A root fetches what its own selection wants the same way, a model it wants
 whole included (kindlingai/model-loader#44). So peers get the manifest when
 the download starts, not when it ends, and each segment as soon as the root
-holds it. The root fetches several files of a model at once, and several
-chunks of each, all within its `-pull-workers` slots. The origin must serve
+holds it. The root fetches several files of a model at once, all within its
+`-pull-workers` slots: a model of at least that many files is fetched one
+chunk of each file at a time, so each file's segments arrive in order and
+its whole-file hash is taken as they stream in; a model of fewer files
+shares the slots out among them, several chunks of each. The origin must serve
 HTTP Range requests: one that answers a range with the whole file fails the
 fetch.
 
@@ -195,6 +198,10 @@ fetch.
   connection of its own: at most `-pull-workers` to a host. Over HTTP/2
   every range to a host (the Hugging Face CDN) shares one connection.
   `-origin-http2` turns HTTP/2 back on (kindlingai/model-loader#49).
+- Segments that land ahead of their file's in-order hash wait in memory, at
+  most 256 MiB in all however many `-pull-workers` there are. One that
+  finds no room is not hashed as it streams, and the whole-file check
+  reads it back from the store.
 - A segment fetch holds its slot only while it reads from the origin and
   writes to the store. Each segment is hashed as it streams in, through a
   write-only descriptor (on NFS, one open for reading makes the client

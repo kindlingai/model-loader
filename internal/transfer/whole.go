@@ -13,7 +13,10 @@ import (
 
 // Reorder bounds the memory runs that land ahead of their file's in-order
 // whole-file hash (see wholeHash) wait in until it reaches them. Every
-// transfer given the same Reorder shares it.
+// transfer given the same Reorder shares it. A buffer is made for one run
+// and left to the garbage collector when the run ends, not kept for the
+// next: pooled buffers stay live through a collection or two, which in a
+// burst of out-of-order runs doubled what the node held.
 type Reorder struct {
 	mu   sync.Mutex
 	free int64
@@ -21,8 +24,6 @@ type Reorder struct {
 
 // NewReorder returns a Reorder of n bytes.
 func NewReorder(n int64) *Reorder { return &Reorder{free: n} }
-
-var reorderBufs sync.Pool // *[]byte
 
 // get returns an empty buffer for n bytes, or nil if r has no room.
 func (r *Reorder) get(n int64) *[]byte {
@@ -38,17 +39,12 @@ func (r *Reorder) get(n int64) *[]byte {
 	if !ok {
 		return nil
 	}
-	b, _ := reorderBufs.Get().(*[]byte)
-	if b == nil || int64(cap(*b)) < n {
-		s := make([]byte, 0, n)
-		b = &s
-	}
-	return b
+	b := make([]byte, 0, n)
+	return &b
 }
 
-func (r *Reorder) put(b *[]byte, n int64) {
-	*b = (*b)[:0]
-	reorderBufs.Put(b)
+// put gives back the room of a buffer get returned for n bytes.
+func (r *Reorder) put(n int64) {
 	r.mu.Lock()
 	r.free += n
 	r.mu.Unlock()
@@ -251,7 +247,7 @@ func (r *wholeRun) Write(p []byte) (int, error) {
 // drop gives back r's buffer.
 func (r *wholeRun) drop() {
 	if r.buf != nil {
-		r.reorder.put(r.buf, r.length)
+		r.reorder.put(r.length)
 		r.buf = nil
 	}
 }

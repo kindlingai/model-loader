@@ -1,0 +1,2081 @@
+[
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/status",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 266",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJub2RlX2lkIjoibjEiLCJyb2xlcyI6WyJwZWVyIl0sIm1vZGVscyI6W3sibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsInN0YXRlIjoicmVhZHkiLCJieXRlc190b3RhbCI6MzIsImJ5dGVzX2RvbmUiOjMyLCJzb3VyY2UiOiJwZWVyOlx1MDAzY25hc1x1MDAzZVx1MDAyNiIsInVwZGF0ZWRfYXQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloifV0sImRpc2siOnsiYnVkZ2V0X2J5dGVzIjoxLCJ1c2VkX2J5dGVzIjoyLCJldmljdGFibGVfYnl0ZXMiOjN9fQo="
+ },
+ {
+  "api": "lan",
+  "method": "HEAD",
+  "target": "/status",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 266",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "POST",
+  "target": "/status",
+  "status": 405,
+  "header": [
+   "Allow: GET, HEAD",
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "TWV0aG9kIE5vdCBBbGxvd2VkCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/status/",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/statu%73",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 266",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJub2RlX2lkIjoibjEiLCJyb2xlcyI6WyJwZWVyIl0sIm1vZGVscyI6W3sibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsInN0YXRlIjoicmVhZHkiLCJieXRlc190b3RhbCI6MzIsImJ5dGVzX2RvbmUiOjMyLCJzb3VyY2UiOiJwZWVyOlx1MDAzY25hc1x1MDAzZVx1MDAyNiIsInVwZGF0ZWRfYXQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloifV0sImRpc2siOnsiYnVkZ2V0X2J5dGVzIjoxLCJ1c2VkX2J5dGVzIjoyLCJldmljdGFibGVfYnl0ZXMiOjN9fQo="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/status?x=1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 266",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJub2RlX2lkIjoibjEiLCJyb2xlcyI6WyJwZWVyIl0sIm1vZGVscyI6W3sibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsInN0YXRlIjoicmVhZHkiLCJieXRlc190b3RhbCI6MzIsImJ5dGVzX2RvbmUiOjMyLCJzb3VyY2UiOiJwZWVyOlx1MDAzY25hc1x1MDAzZVx1MDAyNiIsInVwZGF0ZWRfYXQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloifV0sImRpc2siOnsiYnVkZ2V0X2J5dGVzIjoxLCJ1c2VkX2J5dGVzIjoyLCJldmljdGFibGVfYnl0ZXMiOjN9fQo="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/nope",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/m/r1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 683",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwiZmlsZXMiOlt7InBhdGgiOiJhLnR4dCIsInNpemUiOjMyLCJzaGEyNTYiOiJkYWZlZmM5MDI5NjIwNTlkYmVjNGI4MDZhM2MzODhlN2IyNWJiMWE5ZTBhYjk3NTc2ZDRlOGQ2MjE5MWFhZGI0Iiwic2VnbWVudF9zaGEyNTYiOlsiZGFmZWZjOTAyOTYyMDU5ZGJlYzRiODA2YTNjMzg4ZTdiMjViYjFhOWUwYWI5NzU3NmQ0ZThkNjIxOTFhYWRiNCJdLCJzZWdtZW50X3NpemUiOjY3MTA4ODY0fSx7InBhdGgiOiJkL2IuYmluIiwic2l6ZSI6MzAwMCwic2hhMjU2IjoiNzI5MTUxNGQyNDkyZmQ3ZmY0OWUxMGJhN2RmOTVkMTlkMzFkMTk5Yjg5ZDc0YmNiNjJjZWJkZWUxYmMxYTQ5OCIsInNlZ21lbnRfc2hhMjU2IjpbIjcyOTE1MTRkMjQ5MmZkN2ZmNDllMTBiYTdkZjk1ZDE5ZDMxZDE5OWI4OWQ3NGJjYjYyY2ViZGVlMWJjMWE0OTgiXSwic2VnbWVudF9zaXplIjo2NzEwODg2NH0seyJwYXRoIjoiZS5qc29uIiwic2l6ZSI6OSwic2hhMjU2IjoiZThjNjI4ZWRjOTk2OGVmMGM2NjhmNTRlMGJhMjYzNmIzNTUwMzM1N2ViMWFjYTBkZGM4MjhhZWFjZTQzMmY2NyIsInNlZ21lbnRfc2hhMjU2IjpbImU4YzYyOGVkYzk5NjhlZjBjNjY4ZjU0ZTBiYTI2MzZiMzU1MDMzNTdlYjFhY2EwZGRjODI4YWVhY2U0MzJmNjciXSwic2VnbWVudF9zaXplIjo2NzEwODg2NH1dfQo="
+ },
+ {
+  "api": "lan",
+  "method": "HEAD",
+  "target": "/manifest/m/r1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 683",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "DELETE",
+  "target": "/manifest/m/r1",
+  "status": 405,
+  "header": [
+   "Allow: GET, HEAD",
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "TWV0aG9kIE5vdCBBbGxvd2VkCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/m",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/m/",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/m/r1/",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest//m/r1",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 50",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /manifest/m/r1"
+  ],
+  "chunked": false,
+  "resp": "PGEgaHJlZj0iL21hbmlmZXN0L20vcjEiPlRlbXBvcmFyeSBSZWRpcmVjdDwvYT4uCgo="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/m/./r1?x=1\u0026y=%20",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 64",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /manifest/m/r1?x=1\u0026y=%20"
+  ],
+  "chunked": false,
+  "resp": "PGEgaHJlZj0iL21hbmlmZXN0L20vcjE/eD0xJmFtcDt5PSUyMCI+VGVtcG9yYXJ5IFJlZGlyZWN0PC9hPi4KCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/a/../m/r1",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 50",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /manifest/m/r1"
+  ],
+  "chunked": false,
+  "resp": "PGEgaHJlZj0iL21hbmlmZXN0L20vcjEiPlRlbXBvcmFyeSBSZWRpcmVjdDwvYT4uCgo="
+ },
+ {
+  "api": "lan",
+  "method": "POST",
+  "target": "/manifest//m/r1",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Location: /manifest/m/r1"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/m/rev%2Fx",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 256",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InJldi94IiwiZmlsZXMiOlt7InBhdGgiOiJhLnR4dCIsInNpemUiOjMyLCJzaGEyNTYiOiJkYWZlZmM5MDI5NjIwNTlkYmVjNGI4MDZhM2MzODhlN2IyNWJiMWE5ZTBhYjk3NTc2ZDRlOGQ2MjE5MWFhZGI0Iiwic2VnbWVudF9zaGEyNTYiOlsiZGFmZWZjOTAyOTYyMDU5ZGJlYzRiODA2YTNjMzg4ZTdiMjViYjFhOWUwYWI5NzU3NmQ0ZThkNjIxOTFhYWRiNCJdLCJzZWdtZW50X3NpemUiOjY3MTA4ODY0fV19Cg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/m/rev%2fx",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 256",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InJldi94IiwiZmlsZXMiOlt7InBhdGgiOiJhLnR4dCIsInNpemUiOjMyLCJzaGEyNTYiOiJkYWZlZmM5MDI5NjIwNTlkYmVjNGI4MDZhM2MzODhlN2IyNWJiMWE5ZTBhYjk3NTc2ZDRlOGQ2MjE5MWFhZGI0Iiwic2VnbWVudF9zaGEyNTYiOlsiZGFmZWZjOTAyOTYyMDU5ZGJlYzRiODA2YTNjMzg4ZTdiMjViYjFhOWUwYWI5NzU3NmQ0ZThkNjIxOTFhYWRiNCJdLCJzZWdtZW50X3NpemUiOjY3MTA4ODY0fV19Cg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/m/rev/x",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/nope/nope",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/%6D/r1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 683",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwiZmlsZXMiOlt7InBhdGgiOiJhLnR4dCIsInNpemUiOjMyLCJzaGEyNTYiOiJkYWZlZmM5MDI5NjIwNTlkYmVjNGI4MDZhM2MzODhlN2IyNWJiMWE5ZTBhYjk3NTc2ZDRlOGQ2MjE5MWFhZGI0Iiwic2VnbWVudF9zaGEyNTYiOlsiZGFmZWZjOTAyOTYyMDU5ZGJlYzRiODA2YTNjMzg4ZTdiMjViYjFhOWUwYWI5NzU3NmQ0ZThkNjIxOTFhYWRiNCJdLCJzZWdtZW50X3NpemUiOjY3MTA4ODY0fSx7InBhdGgiOiJkL2IuYmluIiwic2l6ZSI6MzAwMCwic2hhMjU2IjoiNzI5MTUxNGQyNDkyZmQ3ZmY0OWUxMGJhN2RmOTVkMTlkMzFkMTk5Yjg5ZDc0YmNiNjJjZWJkZWUxYmMxYTQ5OCIsInNlZ21lbnRfc2hhMjU2IjpbIjcyOTE1MTRkMjQ5MmZkN2ZmNDllMTBiYTdkZjk1ZDE5ZDMxZDE5OWI4OWQ3NGJjYjYyY2ViZGVlMWJjMWE0OTgiXSwic2VnbWVudF9zaXplIjo2NzEwODg2NH0seyJwYXRoIjoiZS5qc29uIiwic2l6ZSI6OSwic2hhMjU2IjoiZThjNjI4ZWRjOTk2OGVmMGM2NjhmNTRlMGJhMjYzNmIzNTUwMzM1N2ViMWFjYTBkZGM4MjhhZWFjZTQzMmY2NyIsInNlZ21lbnRfc2hhMjU2IjpbImU4YzYyOGVkYzk5NjhlZjBjNjY4ZjU0ZTBiYTI2MzZiMzU1MDMzNTdlYjFhY2EwZGRjODI4YWVhY2U0MzJmNjciXSwic2VnbWVudF9zaXplIjo2NzEwODg2NH1dfQo="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 32",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Segment-Sha256: dafefc902962059dbec4b806a3c388e7b25bb1a9e0ab97576d4e8d62191aadb4",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "aGVsbG8gd29ybGQsIHRoaXMgaXMgYSB0ZXN0IGZpbGU="
+ },
+ {
+  "api": "lan",
+  "method": "HEAD",
+  "target": "/blob/m/r1/a.txt",
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 32",
+   "X-Segment-Sha256: dafefc902962059dbec4b806a3c388e7b25bb1a9e0ab97576d4e8d62191aadb4",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=0-4"
+  },
+  "status": 206,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 5",
+   "Content-Range: bytes 0-4/32",
+   "Content-Type: text/plain; charset=utf-8"
+  ],
+  "chunked": false,
+  "resp": "aGVsbG8="
+ },
+ {
+  "api": "lan",
+  "method": "HEAD",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=0-4"
+  },
+  "status": 206,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 5",
+   "Content-Range: bytes 0-4/32"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=-5"
+  },
+  "status": 206,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 5",
+   "Content-Range: bytes 27-31/32",
+   "Content-Type: text/plain; charset=utf-8"
+  ],
+  "chunked": false,
+  "resp": "IGZpbGU="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=5-"
+  },
+  "status": 206,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 27",
+   "Content-Range: bytes 5-31/32",
+   "Content-Type: text/plain; charset=utf-8"
+  ],
+  "chunked": false,
+  "resp": "IHdvcmxkLCB0aGlzIGlzIGEgdGVzdCBmaWxl"
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=10-1000"
+  },
+  "status": 206,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 22",
+   "Content-Range: bytes 10-31/32",
+   "Content-Type: text/plain; charset=utf-8"
+  ],
+  "chunked": false,
+  "resp": "ZCwgdGhpcyBpcyBhIHRlc3QgZmlsZQ=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=100-"
+  },
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */32"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=0-1,3-4"
+  },
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */32"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "items=0-1"
+  },
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */32"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "HEAD",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=100-"
+  },
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Range: bytes */32"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "X-Range-XXH64": "zzz"
+  },
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 40",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "Y2hlY2tzOiAienp6Ijogd2FudCBvZmZzZXQrbGVuZ3RoPXh4aDY0Cg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "X-Range-XXH64": "0+5=0000000000000000"
+  },
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 32",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Segment-Sha256: dafefc902962059dbec4b806a3c388e7b25bb1a9e0ab97576d4e8d62191aadb4",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "aGVsbG8gd29ybGQsIHRoaXMgaXMgYSB0ZXN0IGZpbGU="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/d/b.bin",
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 3000",
+   "Content-Type: application/octet-stream",
+   "X-Segment-Sha256: 7291514d2492fd7ff49e10ba7df95d19d31d199b89d74bcb62cebdee1bc1a498",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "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"
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/d%2Fb.bin",
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 3000",
+   "Content-Type: application/octet-stream",
+   "X-Segment-Sha256: 7291514d2492fd7ff49e10ba7df95d19d31d199b89d74bcb62cebdee1bc1a498",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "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"
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/d/b.bin",
+  "headers": {
+   "Range": "bytes=1000-2999"
+  },
+  "status": 206,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 2000",
+   "Content-Range: bytes 1000-2999/3000",
+   "Content-Type: application/octet-stream"
+  ],
+  "chunked": false,
+  "resp": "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"
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/e.json",
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 9",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Segment-Sha256: e8c628edc9968ef0c668f54e0ba2636b35503357eb1aca0ddc828aeace432f67",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "eyJhIjogMX0K"
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/nope",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 47",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /blob/m/r1/"
+  ],
+  "chunked": false,
+  "resp": "PGEgaHJlZj0iL2Jsb2IvbS9yMS8iPlRlbXBvcmFyeSBSZWRpcmVjdDwvYT4uCgo="
+ },
+ {
+  "api": "lan",
+  "method": "HEAD",
+  "target": "/blob/m/r1",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /blob/m/r1/"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1?q=1",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 51",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /blob/m/r1/?q=1"
+  ],
+  "chunked": false,
+  "resp": "PGEgaHJlZj0iL2Jsb2IvbS9yMS8/cT0xIj5UZW1wb3JhcnkgUmVkaXJlY3Q8L2E+LgoK"
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/rev%2Fx/a.txt",
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 32",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Segment-Sha256: dafefc902962059dbec4b806a3c388e7b25bb1a9e0ab97576d4e8d62191aadb4",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "aGVsbG8gd29ybGQsIHRoaXMgaXMgYSB0ZXN0IGZpbGU="
+ },
+ {
+  "api": "lan",
+  "method": "PUT",
+  "target": "/blob/m/r1/a.txt",
+  "status": 405,
+  "header": [
+   "Allow: GET, HEAD",
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "TWV0aG9kIE5vdCBBbGxvd2VkCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */10"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "HEAD",
+  "target": "/blob/m/r2/a.bin",
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Range: bytes */10"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "headers": {
+   "Range": "bytes=0-1"
+  },
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */10"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/nope/a.bin",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/./a.txt",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 52",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /blob/m/r1/a.txt"
+  ],
+  "chunked": false,
+  "resp": "PGEgaHJlZj0iL2Jsb2IvbS9yMS9hLnR4dCI+VGVtcG9yYXJ5IFJlZGlyZWN0PC9hPi4KCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/blob/m/r1/%2E%2E/r1/a.txt",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/segments/m/r1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 206",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwibm9kZV9pZCI6Im4xIiwiY2F0YWxvZ2VkIjp0cnVlLCJyb2xlcyI6WyJwZWVyIl0sImZpbGVzIjp7ImEudHh0Ijp7InNlZ21lbnRzIjoxLCJoZWxkIjpbWzAsMV1dfSwiZC9iLmJpbiI6eyJzZWdtZW50cyI6MSwiaGVsZCI6W1swLDFdXX0sImUuanNvbiI6eyJzZWdtZW50cyI6MSwiaGVsZCI6W1swLDFdXX19fQo="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/segments/m/r1?bits=1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 203",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwibm9kZV9pZCI6Im4xIiwiY2F0YWxvZ2VkIjp0cnVlLCJyb2xlcyI6WyJwZWVyIl0sImZpbGVzIjp7ImEudHh0Ijp7InNlZ21lbnRzIjoxLCJiaXRzIjoiQVE9PSJ9LCJkL2IuYmluIjp7InNlZ21lbnRzIjoxLCJiaXRzIjoiQVE9PSJ9LCJlLmpzb24iOnsic2VnbWVudHMiOjEsImJpdHMiOiJBUT09In19fQo="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/segments/m/r2",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 91",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIyIiwibm9kZV9pZCI6Im4xIiwiY2F0YWxvZ2VkIjpmYWxzZSwicm9sZXMiOlsicGVlciJdLCJmaWxlcyI6e319Cg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/segments/m/nope",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 93",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6Im5vcGUiLCJub2RlX2lkIjoibjEiLCJjYXRhbG9nZWQiOmZhbHNlLCJyb2xlcyI6WyJwZWVyIl0sImZpbGVzIjp7fX0K"
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/segments/m/rev%2Fx",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 131",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InJldi94Iiwibm9kZV9pZCI6Im4xIiwiY2F0YWxvZ2VkIjpmYWxzZSwicm9sZXMiOlsicGVlciJdLCJmaWxlcyI6eyJhLnR4dCI6eyJzZWdtZW50cyI6MSwiaGVsZCI6W1swLDFdXX19fQo="
+ },
+ {
+  "api": "lan",
+  "method": "POST",
+  "target": "/segments/m/r1",
+  "status": 405,
+  "header": [
+   "Allow: GET, HEAD",
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "TWV0aG9kIE5vdCBBbGxvd2VkCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/caf%C3%A9",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/manifest/café/x",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "lan",
+  "method": "GET",
+  "target": "/a//b/../é",
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 49",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /a/%25C3%25A9"
+  ],
+  "chunked": false,
+  "resp": "PGEgaHJlZj0iL2EvJTI1QzMlMjVBOSI+VGVtcG9yYXJ5IFJlZGlyZWN0PC9hPi4KCg=="
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/manifest/pm/v1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 93",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6InBtIiwicmV2aXNpb24iOiJ2MSIsImZpbGVzIjpbeyJwYXRoIjoiZiIsInNpemUiOjEwLCJzaGEyNTYiOiIiLCJzZWdtZW50X3NpemUiOjR9XX0K"
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/manifest/err/v1",
+  "status": 502,
+  "header": [
+   "Connection: close",
+   "Content-Length: 12",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "b3JpZ2luIGRvd24K"
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/manifest/zz/v1",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/manifest/m/r1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 683",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwiZmlsZXMiOlt7InBhdGgiOiJhLnR4dCIsInNpemUiOjMyLCJzaGEyNTYiOiJkYWZlZmM5MDI5NjIwNTlkYmVjNGI4MDZhM2MzODhlN2IyNWJiMWE5ZTBhYjk3NTc2ZDRlOGQ2MjE5MWFhZGI0Iiwic2VnbWVudF9zaGEyNTYiOlsiZGFmZWZjOTAyOTYyMDU5ZGJlYzRiODA2YTNjMzg4ZTdiMjViYjFhOWUwYWI5NzU3NmQ0ZThkNjIxOTFhYWRiNCJdLCJzZWdtZW50X3NpemUiOjY3MTA4ODY0fSx7InBhdGgiOiJkL2IuYmluIiwic2l6ZSI6MzAwMCwic2hhMjU2IjoiNzI5MTUxNGQyNDkyZmQ3ZmY0OWUxMGJhN2RmOTVkMTlkMzFkMTk5Yjg5ZDc0YmNiNjJjZWJkZWUxYmMxYTQ5OCIsInNlZ21lbnRfc2hhMjU2IjpbIjcyOTE1MTRkMjQ5MmZkN2ZmNDllMTBiYTdkZjk1ZDE5ZDMxZDE5OWI4OWQ3NGJjYjYyY2ViZGVlMWJjMWE0OTgiXSwic2VnbWVudF9zaXplIjo2NzEwODg2NH0seyJwYXRoIjoiZS5qc29uIiwic2l6ZSI6OSwic2hhMjU2IjoiZThjNjI4ZWRjOTk2OGVmMGM2NjhmNTRlMGJhMjYzNmIzNTUwMzM1N2ViMWFjYTBkZGM4MjhhZWFjZTQzMmY2NyIsInNlZ21lbnRfc2hhMjU2IjpbImU4YzYyOGVkYzk5NjhlZjBjNjY4ZjU0ZTBiYTI2MzZiMzU1MDMzNTdlYjFhY2EwZGRjODI4YWVhY2U0MzJmNjciXSwic2VnbWVudF9zaXplIjo2NzEwODg2NH1dfQo="
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "status": 502,
+  "header": [
+   "Connection: close",
+   "Content-Length: 33",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "b3JpZ2luOiBhLmJpbiBbMCwgMTApIHByaW9yaXR5IDAK"
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "headers": {
+   "Range": "bytes=2-",
+   "X-Priority": "7"
+  },
+  "status": 502,
+  "header": [
+   "Connection: close",
+   "Content-Length: 33",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "b3JpZ2luOiBhLmJpbiBbMiwgMTApIHByaW9yaXR5IDcK"
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "headers": {
+   "X-Priority": "+5"
+  },
+  "status": 502,
+  "header": [
+   "Connection: close",
+   "Content-Length: 33",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "b3JpZ2luOiBhLmJpbiBbMCwgMTApIHByaW9yaXR5IDUK"
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "headers": {
+   "X-Priority": "abc"
+  },
+  "status": 502,
+  "header": [
+   "Connection: close",
+   "Content-Length: 33",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "b3JpZ2luOiBhLmJpbiBbMCwgMTApIHByaW9yaXR5IDAK"
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "headers": {
+   "X-No-Pull": "1"
+  },
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */10"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r3/a.bin",
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */10"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "X-Range-XXH64": "0+5=00000000000000ff"
+  },
+  "status": 422,
+  "header": [
+   "Connection: close",
+   "Content-Length: 55",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "MCs1PTAwMDAwMDAwMDAwMDAwZmY6IGNvbnN1bWVyIGNoZWNrc3VtIGRvZXMgbm90IG1hdGNoCg=="
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "X-No-Pull": "1",
+   "X-Range-XXH64": "0+5=00000000000000ff"
+  },
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 32",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Segment-Sha256: dafefc902962059dbec4b806a3c388e7b25bb1a9e0ab97576d4e8d62191aadb4",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "aGVsbG8gd29ybGQsIHRoaXMgaXMgYSB0ZXN0IGZpbGU="
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 32",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Segment-Sha256: dafefc902962059dbec4b806a3c388e7b25bb1a9e0ab97576d4e8d62191aadb4",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "aGVsbG8gd29ybGQsIHRoaXMgaXMgYSB0ZXN0IGZpbGU="
+ },
+ {
+  "api": "pull",
+  "method": "GET",
+  "target": "/blob/pm/v1/f",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/segments/m/r1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 286",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwibm9kZV9pZCI6Im4xIiwiY2F0YWxvZ2VkIjp0cnVlLCJyb2xlcyI6WyJwZWVyIl0sImZpbGVzIjp7ImEudHh0Ijp7InNlZ21lbnRzIjoxLCJoZWxkIjpbWzAsMV1dfSwiZC9iLmJpbiI6eyJzZWdtZW50cyI6MSwiaGVsZCI6W1swLDFdXX0sImUuanNvbiI6eyJzZWdtZW50cyI6MSwiaGVsZCI6W1swLDFdXX19LCJyZWxheWVkIjpbeyJub2RlX2lkIjoibmFzIiwiZmlsZXMiOnsidy5iaW4iOnsic2VnbWVudHMiOjEyLCJoZWxkIjpbWzAsMTJdXX19fV19Cg=="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/segments/m/r1",
+  "headers": {
+   "X-Relayed": "1"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 206",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwibm9kZV9pZCI6Im4xIiwiY2F0YWxvZ2VkIjp0cnVlLCJyb2xlcyI6WyJwZWVyIl0sImZpbGVzIjp7ImEudHh0Ijp7InNlZ21lbnRzIjoxLCJoZWxkIjpbWzAsMV1dfSwiZC9iLmJpbiI6eyJzZWdtZW50cyI6MSwiaGVsZCI6W1swLDFdXX0sImUuanNvbiI6eyJzZWdtZW50cyI6MSwiaGVsZCI6W1swLDFdXX19fQo="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/segments/zz/v1?bits=1",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 172",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbCI6Inp6IiwicmV2aXNpb24iOiJ2MSIsIm5vZGVfaWQiOiJuMSIsImNhdGFsb2dlZCI6ZmFsc2UsInJvbGVzIjpbInBlZXIiXSwiZmlsZXMiOnt9LCJyZWxheWVkIjpbeyJub2RlX2lkIjoibmFzIiwiZmlsZXMiOnsidy5iaW4iOnsic2VnbWVudHMiOjEyLCJoZWxkIjpbWzAsMTJdXX19fV19Cg=="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r1/relayed.bin",
+  "status": 206,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 5",
+   "Content-Range: bytes 0-4/100",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Segment-Sha256: abc",
+   "X-Segment-Trust: origin"
+  ],
+  "chunked": false,
+  "resp": "aGVsbG8="
+ },
+ {
+  "api": "relay",
+  "method": "HEAD",
+  "target": "/blob/m/r1/relayed.bin",
+  "status": 206,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 5",
+   "Content-Range: bytes 0-4/100",
+   "X-Segment-Sha256: abc",
+   "X-Segment-Trust: origin"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r1/relayed.bin",
+  "headers": {
+   "X-Relayed": "1"
+  },
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r1/ct.bin",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 2",
+   "Content-Type: application/x-test"
+  ],
+  "chunked": false,
+  "resp": "AAE="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r1/check.bin",
+  "status": 422,
+  "header": [
+   "Connection: close",
+   "Content-Length: 48",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "cmVsYXk6IHBlZXIgcDogY29uc3VtZXIgY2hlY2tzdW0gZG9lcyBub3QgbWF0Y2gK"
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r1/fail.bin",
+  "status": 502,
+  "header": [
+   "Connection: close",
+   "Content-Length: 20",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "cmVsYXk6IHBlZXIgcDogYm9vbQo="
+ },
+ {
+  "api": "relay",
+  "method": "HEAD",
+  "target": "/blob/m/r1/fail.bin",
+  "status": 502,
+  "header": [
+   "Connection: close",
+   "Content-Length: 20",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/nomf/r/x",
+  "headers": {
+   "Range": "bytes=1-2",
+   "X-Priority": "3"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8"
+  ],
+  "chunked": false,
+  "resp": "cmVsYXllZCBieXRlcz0xLTIgMw=="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 9",
+   "Content-Type: text/plain; charset=utf-8"
+  ],
+  "chunked": false,
+  "resp": "cmVsYXllZCAg"
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r2/a.bin",
+  "headers": {
+   "X-Relayed": "1"
+  },
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */10"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "status": 200,
+  "header": [
+   "Accept-Ranges: bytes",
+   "Connection: close",
+   "Content-Length: 32",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Segment-Sha256: dafefc902962059dbec4b806a3c388e7b25bb1a9e0ab97576d4e8d62191aadb4",
+   "X-Segment-Trust: manifest"
+  ],
+  "chunked": false,
+  "resp": "aGVsbG8gd29ybGQsIHRoaXMgaXMgYSB0ZXN0IGZpbGU="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r1/zz",
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "relay",
+  "method": "GET",
+  "target": "/blob/m/r1/a.txt",
+  "headers": {
+   "Range": "bytes=100-"
+  },
+  "status": 416,
+  "header": [
+   "Connection: close",
+   "Content-Length: 0",
+   "Content-Range: bytes */32"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests",
+  "status": 401,
+  "header": [
+   "Connection: close",
+   "Content-Length: 13",
+   "Content-Type: text/plain; charset=utf-8",
+   "Www-Authenticate: Bearer",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "dW5hdXRob3JpemVkCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests",
+  "headers": {
+   "Authorization": "Bearer nope"
+  },
+  "status": 401,
+  "header": [
+   "Connection: close",
+   "Content-Length: 13",
+   "Content-Type: text/plain; charset=utf-8",
+   "Www-Authenticate: Bearer",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "dW5hdXRob3JpemVkCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests",
+  "headers": {
+   "Authorization": "bearer tok"
+  },
+  "status": 401,
+  "header": [
+   "Connection: close",
+   "Content-Length: 13",
+   "Content-Type: text/plain; charset=utf-8",
+   "Www-Authenticate: Bearer",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "dW5hdXRob3JpemVkCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Type: application/json",
+   "Transfer-Encoding: chunked"
+  ],
+  "chunked": true,
+  "resp": "W3sibmFtZSI6InIwIiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjEiLCJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwiaW5jbHVkZSI6WyIqLmpzb24iXSwicHJpb3JpdHkiOjEwLCJjcmVhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwidXBkYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInN0YXRlIjoicGVuZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifSx7Im5hbWUiOiJyMiIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJwZW5kaW5nIiwiYnl0ZXNfdG90YWwiOjEwMCwiYnl0ZXNfZG9uZSI6NTAsImRpciI6Ii9zdG9yZS9tb2RlbHMvbS9yMSJ9LHsibmFtZSI6InIzIiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjQiLCJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwiaW5jbHVkZSI6WyIqLmpzb24iXSwicHJpb3JpdHkiOjEwLCJjcmVhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwidXBkYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInN0YXRlIjoicGVuZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifSx7Im5hbWUiOiJyNSIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJwZW5kaW5nIiwiYnl0ZXNfdG90YWwiOjEwMCwiYnl0ZXNfZG9uZSI6NTAsImRpciI6Ii9zdG9yZS9tb2RlbHMvbS9yMSJ9LHsibmFtZSI6InI2IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjciLCJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwiaW5jbHVkZSI6WyIqLmpzb24iXSwicHJpb3JpdHkiOjEwLCJjcmVhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwidXBkYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInN0YXRlIjoicGVuZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifSx7Im5hbWUiOiJyOCIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJwZW5kaW5nIiwiYnl0ZXNfdG90YWwiOjEwMCwiYnl0ZXNfZG9uZSI6NTAsImRpciI6Ii9zdG9yZS9tb2RlbHMvbS9yMSJ9LHsibmFtZSI6InI5IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjEwIiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjExIiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjEyIiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjEzIiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjE0IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjE1IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjE2IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjE3IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjE4IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0seyJuYW1lIjoicjE5IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6InBlbmRpbmciLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn1dCg=="
+ },
+ {
+  "api": "local",
+  "method": "HEAD",
+  "target": "/requests",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "local",
+  "method": "POST",
+  "target": "/requests",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 405,
+  "header": [
+   "Allow: GET, HEAD",
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "TWV0aG9kIE5vdCBBbGxvd2VkCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/a/b",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/catalog",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 190",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJtb2RlbHMiOlt7Im5hbWUiOiJnbG0iLCJyZXZpc2lvbiI6Im1haW4iLCJzb3VyY2UiOnsidHlwZSI6Imh1Z2dpbmdmYWNlIiwicmVwbyI6Im9yZy9nbG0ifX0seyJuYW1lIjoic21hbGwiLCJyZXZpc2lvbiI6InYxIiwic291cmNlIjp7InR5cGUiOiJodHRwIiwidXJsIjoiaHR0cHM6Ly9maWxlcy5leGFtcGxlL3NtYWxsLyJ9fV19Cg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/catalog/",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 239",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoieCIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJkb3dubG9hZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifQo="
+ },
+ {
+  "api": "local",
+  "method": "HEAD",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 239",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/none",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/x?wait=",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 239",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoieCIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJkb3dubG9hZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifQo="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/x?wait=abc",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 34",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "d2FpdDogd2FudCBhIGR1cmF0aW9uIHN1Y2ggYXMgMzBzCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/x?wait=-1s",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 34",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "d2FpdDogd2FudCBhIGR1cmF0aW9uIHN1Y2ggYXMgMzBzCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/x?wait=5",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 34",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "d2FpdDogd2FudCBhIGR1cmF0aW9uIHN1Y2ggYXMgMzBzCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/ready?wait=5m",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 237",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoicmVhZHkiLCJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwiaW5jbHVkZSI6WyIqLmpzb24iXSwicHJpb3JpdHkiOjEwLCJjcmVhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwidXBkYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInN0YXRlIjoicmVhZHkiLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0K"
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/ready?wait=1h30m\u0026wait=x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 237",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoicmVhZHkiLCJtb2RlbCI6Im0iLCJyZXZpc2lvbiI6InIxIiwiaW5jbHVkZSI6WyIqLmpzb24iXSwicHJpb3JpdHkiOjEwLCJjcmVhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwidXBkYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInN0YXRlIjoicmVhZHkiLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIn0K"
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/inv?wait=1.5s",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 422,
+  "header": [
+   "Connection: close",
+   "Content-Length: 260",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoiaW52IiwibW9kZWwiOiJtIiwicmV2aXNpb24iOiJyMSIsImluY2x1ZGUiOlsiKi5qc29uIl0sInByaW9yaXR5IjoxMCwiY3JlYXRlZCI6IjIwMjYtMTAtMjRUMTU6MDA6MDAuMTIzNDU2WiIsInVwZGF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJzdGF0ZSI6ImludmFsaWQiLCJieXRlc190b3RhbCI6MTAwLCJieXRlc19kb25lIjo1MCwiZGlyIjoiL3N0b3JlL21vZGVscy9tL3IxIiwiZXJyb3IiOiJubyBmaWxlIG5vcGUifQo="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/slow?wait=10ms",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 504,
+  "header": [
+   "Connection: close",
+   "Content-Length: 242",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoic2xvdyIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJkb3dubG9hZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifQo="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/slow?wait=0",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 504,
+  "header": [
+   "Connection: close",
+   "Content-Length: 242",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoic2xvdyIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJkb3dubG9hZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifQo="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/slow?wait=-0s",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 504,
+  "header": [
+   "Connection: close",
+   "Content-Length: 242",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoic2xvdyIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJkb3dubG9hZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifQo="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/none?wait=1s",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/x?wait=1%73",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/x?wait;=1s",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 239",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoieCIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJkb3dubG9hZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifQo="
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "body": "{\"model\":\"m\",\"revision\":\"r1\",\"include\":[\"*\"],\"priority\":3}",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 210",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoieCIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIioiXSwicHJpb3JpdHkiOjMsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJwZW5kaW5nIiwiYnl0ZXNfdG90YWwiOjAsImJ5dGVzX2RvbmUiOjAsImRpciI6Ii9kIn0K"
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "body": " {\"name\":\"x\",\"model\":\"m\"}  \n",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 165",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoieCIsIm1vZGVsIjoibSIsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJwZW5kaW5nIiwiYnl0ZXNfdG90YWwiOjAsImJ5dGVzX2RvbmUiOjAsImRpciI6Ii9kIn0K"
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "body": "{\"name\":\"y\",\"model\":\"m\"}",
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 29",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "Ym9keSBuYW1lcyByZXF1ZXN0IHksIHBhdGggeAo="
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "body": "{\"model\":\"m\",\"zzz\":1}",
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 44",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "YmFkIHJlcXVlc3QgYm9keToganNvbjogdW5rbm93biBmaWVsZCAienp6Igo="
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "body": "{\"model\":\"m\"}{\"model\":\"m\"}",
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 43",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "YmFkIHJlcXVlc3QgYm9keTogbW9yZSB0aGFuIG9uZSBKU09OIHZhbHVlCg=="
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "body": "{\"model\":\"m\"} x",
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 43",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "YmFkIHJlcXVlc3QgYm9keTogbW9yZSB0aGFuIG9uZSBKU09OIHZhbHVlCg=="
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 22",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "YmFkIHJlcXVlc3QgYm9keTogRU9GCg=="
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/bad",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "body": "{\"model\":\"nope\"}",
+  "status": 400,
+  "header": [
+   "Connection: close",
+   "Content-Length: 39",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "aW52YWxpZCByZXF1ZXN0OiBubyBjYXRhbG9nIG1vZGVsIG5vcGUK"
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/fail",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "body": "{\"model\":\"m\"}",
+  "status": 500,
+  "header": [
+   "Connection: close",
+   "Content-Length: 10",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "ZGlzayBmdWxsCg=="
+ },
+ {
+  "api": "local",
+  "method": "PUT",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok",
+   "Content-Type": "text/plain"
+  },
+  "body": "{\"model\":\"m\u003c\u0026\u003e\"}",
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 183",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoieCIsIm1vZGVsIjoibVx1MDAzY1x1MDAyNlx1MDAzZSIsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJwZW5kaW5nIiwiYnl0ZXNfdG90YWwiOjAsImJ5dGVzX2RvbmUiOjAsImRpciI6Ii9kIn0K"
+ },
+ {
+  "api": "local",
+  "method": "DELETE",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 204,
+  "header": [
+   "Connection: close"
+  ],
+  "chunked": false,
+  "resp": ""
+ },
+ {
+  "api": "local",
+  "method": "DELETE",
+  "target": "/requests/none",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 404,
+  "header": [
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "NDA0IHBhZ2Ugbm90IGZvdW5kCg=="
+ },
+ {
+  "api": "local",
+  "method": "DELETE",
+  "target": "/requests/err",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 500,
+  "header": [
+   "Connection: close",
+   "Content-Length: 5",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "Ym9vbQo="
+ },
+ {
+  "api": "local",
+  "method": "POST",
+  "target": "/requests/x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 405,
+  "header": [
+   "Allow: DELETE, GET, HEAD, PUT",
+   "Connection: close",
+   "Content-Length: 19",
+   "Content-Type: text/plain; charset=utf-8",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "TWV0aG9kIE5vdCBBbGxvd2VkCg=="
+ },
+ {
+  "api": "local",
+  "method": "PATCH",
+  "target": "/requests/x",
+  "status": 401,
+  "header": [
+   "Connection: close",
+   "Content-Length: 13",
+   "Content-Type: text/plain; charset=utf-8",
+   "Www-Authenticate: Bearer",
+   "X-Content-Type-Options: nosniff"
+  ],
+  "chunked": false,
+  "resp": "dW5hdXRob3JpemVkCg=="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests/%78",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 200,
+  "header": [
+   "Connection: close",
+   "Content-Length: 239",
+   "Content-Type: application/json"
+  ],
+  "chunked": false,
+  "resp": "eyJuYW1lIjoieCIsIm1vZGVsIjoibSIsInJldmlzaW9uIjoicjEiLCJpbmNsdWRlIjpbIiouanNvbiJdLCJwcmlvcml0eSI6MTAsImNyZWF0ZWQiOiIyMDI2LTEwLTI0VDE1OjAwOjAwLjEyMzQ1NloiLCJ1cGRhdGVkIjoiMjAyNi0xMC0yNFQxNTowMDowMC4xMjM0NTZaIiwic3RhdGUiOiJkb3dubG9hZGluZyIsImJ5dGVzX3RvdGFsIjoxMDAsImJ5dGVzX2RvbmUiOjUwLCJkaXIiOiIvc3RvcmUvbW9kZWxzL20vcjEifQo="
+ },
+ {
+  "api": "local",
+  "method": "GET",
+  "target": "/requests//x",
+  "headers": {
+   "Authorization": "Bearer tok"
+  },
+  "status": 307,
+  "header": [
+   "Connection: close",
+   "Content-Length: 47",
+   "Content-Type: text/html; charset=utf-8",
+   "Location: /requests/x"
+  ],
+  "chunked": false,
+  "resp": "PGEgaHJlZj0iL3JlcXVlc3RzL3giPlRlbXBvcmFyeSBSZWRpcmVjdDwvYT4uCgo="
+ }
+]

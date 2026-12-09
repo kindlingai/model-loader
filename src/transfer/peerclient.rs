@@ -17,12 +17,12 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::fetch::{Claims, Fetched};
-use super::server_types::{
+use super::usertimeout::set_user_timeout;
+use super::{Ctx, Error, ErrorKind};
+use crate::server::{
     BITS_PARAM, HEADER_NO_PULL, HEADER_PRIORITY, HEADER_RANGE_XXH64, HEADER_RELAYED,
     HEADER_SEGMENT_SHA256, HEADER_SEGMENT_TRUST, SegmentsResponse, StatusResponse,
 };
-use super::usertimeout::set_user_timeout;
-use super::{Ctx, Error, ErrorKind};
 use crate::store::{Manifest, RangeCheck, format_checks};
 
 /// Go's `url.PathEscape`: everything but unreserved characters and

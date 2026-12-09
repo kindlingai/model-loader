@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt;
 use super::peerclient::MAX_SEGMENTS_BODY;
 use super::testutil::{Req, Resp, RespBody, build_manifest_file, serve, temp_store};
 use super::*;
+use crate::server::StatusResponse;
 use crate::store::{Manifest, RevisionState, Store};
 
 /// Answers requests as a node's LAN API does, from `st`: GET /status,

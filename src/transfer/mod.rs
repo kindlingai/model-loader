@@ -17,7 +17,6 @@ mod fetch;
 mod limit;
 mod peerclient;
 mod rate;
-mod server_types;
 mod stats;
 mod usertimeout;
 mod whole;
@@ -52,11 +51,6 @@ pub use fetch::{
 pub use limit::Limiter;
 pub use peerclient::{PeerClient, escape_path};
 pub use rate::{Rate, limit_reader};
-// Stand-ins for `crate::server` types until the server port lands (see
-// server_types.rs).
-pub use server_types::{
-    DiskStatus, FileSegments, ModelStatus, RelayedHolder, SegmentsResponse, StatusResponse,
-};
 pub use stats::{Stats, StatsSnapshot};
 pub use whole::Reorder;
 

@@ -1,0 +1,72 @@
+{
+  "model": "glm",
+  "revision": "main",
+  "files": [
+    {
+      "path": "config.json",
+      "complete": true,
+      "segments_done": [
+        true
+      ],
+      "held": [
+        [
+          0,
+          1
+        ]
+      ],
+      "used": [
+        1700000000
+      ]
+    },
+    {
+      "path": "model-00001.safetensors",
+      "complete": false,
+      "segments_done": [
+        true,
+        true,
+        false,
+        true
+      ],
+      "held": [
+        [
+          0,
+          2
+        ],
+        [
+          3,
+          4
+        ]
+      ],
+      "segment_sha256": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "",
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      ],
+      "trust": [
+        "origin",
+        "",
+        "",
+        "requester"
+      ],
+      "checked": [
+        "5+10=00000000deadbeef",
+        "201326592+5=0000000000000001"
+      ],
+      "used": [
+        1700000100,
+        1700000101,
+        0,
+        1700000103
+      ]
+    },
+    {
+      "path": "a\u0026b/\u003cx\u003e.txt",
+      "complete": true,
+      "segments_done": null,
+      "held": []
+    }
+  ],
+  "updated_at": "2026-12-09T23:07:49.442252471Z",
+  "last_source": "peer:10.0.0.2:7762"
+}

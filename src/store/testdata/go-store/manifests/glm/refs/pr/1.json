@@ -1,0 +1,21 @@
+{
+  "model": "glm",
+  "revision": "refs/pr/1",
+  "files": [
+    {
+      "path": "experts/w.k4",
+      "size": 102400,
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "segment_size": 4096
+    },
+    {
+      "path": "config.json",
+      "size": 10,
+      "sha256": "cc4a7fdce61d47875b680cff04a07be0fd2a5d4381197456c89fe9903a7fef04",
+      "segment_sha256": [
+        "cc4a7fdce61d47875b680cff04a07be0fd2a5d4381197456c89fe9903a7fef04"
+      ],
+      "segment_size": 67108864
+    }
+  ]
+}

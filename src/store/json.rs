@@ -162,54 +162,18 @@ impl<'de> Deserialize<'de> for Pair {
 
 /// Go's zero `time.Time`, January 1 of year 1, UTC.
 pub(crate) fn go_zero_time() -> OffsetDateTime {
-    time::macros::datetime!(0001-01-01 0:00 UTC)
+    crate::request::gotime::ZERO
 }
 
 /// Formats `t` as Go's `time.RFC3339Nano`, the way Go marshals a
-/// `time.Time`: nanoseconds with trailing zeros trimmed, and `Z` for a
-/// zero offset.
+/// `time.Time`. Shares [`crate::request::gotime::format`].
 pub fn format_rfc3339_nano(t: OffsetDateTime) -> String {
-    let mut s = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        t.year(),
-        u8::from(t.month()),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
-    );
-    let ns = t.nanosecond();
-    if ns != 0 {
-        let frac = format!("{ns:09}");
-        s.push('.');
-        s.push_str(frac.trim_end_matches('0'));
-    }
-    let off = t.offset().whole_seconds();
-    if off == 0 {
-        s.push('Z');
-    } else {
-        let sign = if off < 0 { '-' } else { '+' };
-        let m = off.unsigned_abs() / 60;
-        s.push_str(&format!("{sign}{:02}:{:02}", m / 60, m % 60));
-    }
-    s
+    crate::request::gotime::format(&t)
 }
 
 /// Serde for a Go `time.Time` field.
 pub(crate) mod go_time {
-    use super::*;
-
-    pub(crate) fn serialize<S: Serializer>(t: &OffsetDateTime, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&format_rfc3339_nano(*t))
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<OffsetDateTime, D::Error> {
-        match Option::<String>::deserialize(d)? {
-            None => Ok(go_zero_time()),
-            Some(s) => OffsetDateTime::parse(&s, &time::format_description::well_known::Rfc3339)
-                .map_err(|e| de::Error::custom(format!("parsing time {:?}: {e}", s))),
-        }
-    }
+    pub(crate) use crate::request::gotime::{deserialize, serialize};
 }
 
 #[cfg(test)]

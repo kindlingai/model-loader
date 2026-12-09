@@ -38,6 +38,8 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
 tempfile = "3"
+# source tests: a local TLS server, to check HTTP/2 is negotiated only when asked for.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [profile.release]
 strip = true

@@ -34,7 +34,7 @@ mod small_test;
 #[cfg(test)]
 mod store_test;
 #[cfg(test)]
-mod testutil;
+pub(crate) mod testutil;
 #[cfg(all(test, target_os = "linux"))]
 mod uncache_linux_test;
 

@@ -5,7 +5,8 @@ use std::sync::{Mutex, MutexGuard};
 use super::manifest::{DEFAULT_SEGMENT_SIZE, set_chunk_size};
 use super::osx::lock;
 
-static CHUNK_LOCK: Mutex<()> = Mutex::new(());
+/// One lock for the process-wide chunk size, shared by every module's tests.
+pub(crate) static CHUNK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Holds the chunk size at a value for one test, as Go's `TestMain` (1)
 /// and `withChunk` do; tests that hold one run one at a time even in one

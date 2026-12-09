@@ -5,7 +5,7 @@
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -19,7 +19,7 @@ use crate::store::{
     DEFAULT_SEGMENT_SIZE, FileManifest, HashInput, Manifest, Store, set_chunk_size,
 };
 
-static CHUNK_LOCK: Mutex<()> = Mutex::new(());
+use crate::store::testutil::CHUNK_LOCK;
 
 /// Holds the process-wide chunk size at a value for one test (Go's
 /// `TestMain` sets it to 1 for the package).

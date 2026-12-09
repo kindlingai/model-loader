@@ -17,7 +17,7 @@ use crate::store::{
     DEFAULT_SEGMENT_SIZE, FileManifest, Manifest, RevisionState, Store, set_chunk_size,
 };
 
-static CHUNK_LOCK: Mutex<()> = Mutex::new(());
+use crate::store::testutil::CHUNK_LOCK;
 
 /// Holds the chunk size (and the sync hook) for one test, so tests that
 /// hold one run one at a time even in one process.

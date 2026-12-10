@@ -1,16 +1,15 @@
-//! GET /segments/{model}/{revision}: which segments of each file a node
-//! holds. Port of `segments.go`.
+//! `GET /segments/{model}/{revision}`: which segments of each file a node holds.
 
 use std::collections::{BTreeMap, HashMap};
 
+use ::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use http::StatusCode;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::gohttp::{Reply, Request};
-use super::{RelayedHolder, Server};
+use super::http::{Reply, Request};
+use super::{RelayedHolder, Server, blocking, valid_model, valid_revision};
 use crate::catalog::nullable;
 use crate::store::{Manifest, runs};
 
@@ -136,7 +135,7 @@ impl FileSegments {
     }
 }
 
-/// Packs `done` into half-open index ranges. Go's `HeldRanges`.
+/// Packs `done` into half-open index ranges.
 pub fn held_ranges(done: &[bool]) -> Vec<[i64; 2]> {
     runs(done)
         .into_iter()
@@ -209,6 +208,9 @@ pub(crate) fn held_segments(done: &[bool], n: usize, bits: bool) -> Option<FileS
 impl Server {
     pub(crate) async fn handle_segments(&self, r: &Request) -> Reply {
         let (model, revision) = (r.path_value("model"), r.path_value("revision"));
+        if !valid_model(model) || !valid_revision(revision) {
+            return Reply::error("invalid model or revision", StatusCode::BAD_REQUEST);
+        }
         let st = self.status.status();
         let mut resp = SegmentsResponse {
             model: model.to_string(),
@@ -226,27 +228,35 @@ impl Server {
             resp.relayed = rl.relayed_segments(&r.cancel, model, revision).await;
         }
         let Ok(m) = self.load_manifest(model, revision).await else {
-            // No manifest: this node holds nothing of it. That is an
-            // answer, not a 404, so a 404 means only "too old to have
-            // /segments".
+            // No manifest: this node holds nothing of it. Return 200 with empty
+            // files rather than 404 (404 signals an older peer without /segments).
             return Reply::json(StatusCode::OK, &resp);
         };
         let Ok(rs) = self.revision_state(&m).await else {
             return Reply::error("state unavailable", StatusCode::INTERNAL_SERVER_ERROR);
         };
         let bits = r.query_get(super::BITS_PARAM) == "1";
-        for fm in &m.files {
-            let n = fm.num_segments();
-            let held = rs.view(fm, |fs| {
-                // A longer list is stale state; see transfer.FetchFile.
-                let done = &fs.segments_done[..fs.segments_done.len().min(n)];
-                held_segments(done, n, bits)
-            });
-            if let Some(h) = held {
-                resp.files.insert(fm.path.clone(), h);
+        match blocking(move || {
+            for fm in &m.files {
+                let n = fm.num_segments();
+                let held = rs.view(fm, |fs| {
+                    // A longer list is stale state; clamp to manifest segment count.
+                    let done = &fs.segments_done[..fs.segments_done.len().min(n)];
+                    held_segments(done, n, bits)
+                });
+                if let Some(h) = held {
+                    resp.files.insert(fm.path.clone(), h);
+                }
             }
+            let mut body = crate::store::to_go_json(&resp, false).map_err(std::io::Error::other)?;
+            body.push(b'\n');
+            Ok(body)
+        })
+        .await
+        {
+            Ok(body) => Reply::json_bytes(StatusCode::OK, body),
+            Err(_) => Reply::error("encode segments failed", StatusCode::INTERNAL_SERVER_ERROR),
         }
-        Reply::json(StatusCode::OK, &resp)
     }
 }
 
@@ -261,10 +271,8 @@ fn serialize_bits<S: Serializer>(b: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::
     }
 }
 
-/// A Go `[]byte`: base64, or null for nil.
+/// Base64-encoded byte slice, or `null` for `None`.
 fn deserialize_bits<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
-    // Copied a second time only to drop line breaks, which Go's decoder
-    // skips.
     match Option::<String>::deserialize(d)? {
         None => Ok(None),
         Some(s) if s.contains(['\r', '\n']) => {
@@ -275,8 +283,7 @@ fn deserialize_bits<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, 
     }
 }
 
-/// A Go `[][2]int`: null is empty; each pair is read as Go reads a
-/// `[2]int`, extra elements dropped and missing ones zero.
+/// Array of `[start, end]` integer pairs (`null` decodes as empty).
 fn deserialize_pairs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[i64; 2]>, D::Error> {
     struct Pair([i64; 2]);
     impl<'de> Deserialize<'de> for Pair {

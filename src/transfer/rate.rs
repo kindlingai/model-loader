@@ -1,15 +1,16 @@
-//! Byte-rate caps on reads from a kind of source. Port of `rate.go`.
+//! Byte-rate caps on reads from a kind of source.
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
+use super::lock;
 use crate::source::Body;
 
 /// The most bytes a Rate lets through ahead of its pace, and the most one
@@ -70,22 +71,22 @@ impl Rate {
     }
 
     pub(crate) fn bucket(&self) -> std::sync::MutexGuard<'_, Bucket> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.inner)
     }
 
     fn now(&self) -> Instant {
         match &self.clock {
             Clock::Real => Instant::now(),
             #[cfg(test)]
-            Clock::Fake(t) => *t.lock().unwrap_or_else(PoisonError::into_inner),
+            Clock::Fake(t) => *lock(t),
         }
     }
 
     /// Takes `n` bytes from the bucket and returns how long to wait before
     /// they are paid for.
     pub(crate) fn reserve(&self, n: usize) -> Duration {
-        let now = self.now();
         let mut b = self.bucket();
+        let now = self.now();
         if let Some(last) = b.last {
             let idle = now.saturating_duration_since(last).as_secs_f64();
             b.tokens = (b.tokens + idle * self.rate).min(RATE_BURST as f64);
@@ -95,7 +96,6 @@ impl Rate {
         if b.tokens >= 0.0 {
             return Duration::ZERO;
         }
-        // Go's time.Duration(float) truncates to the nanosecond.
         Duration::from_nanos((-b.tokens / self.rate * 1e9) as u64)
     }
 
@@ -114,7 +114,7 @@ impl Rate {
             },
             #[cfg(test)]
             Clock::Fake(t) => {
-                *t.lock().unwrap_or_else(PoisonError::into_inner) += d;
+                *lock(t) += d;
                 if cancel.is_cancelled() {
                     Err(())
                 } else {
@@ -168,8 +168,7 @@ impl Rate {
     }
 }
 
-/// Go's `(*Rate).Reader` on a nil-able Rate: `body` held to `r`'s pace, or
-/// `body` itself when there is no Rate.
+/// Wraps `body` to follow `r`'s pace, or returns `body` unchanged when `r` is `None`.
 pub fn limit_reader(r: Option<&Arc<Rate>>, cancel: &CancellationToken, body: Body) -> Body {
     match r {
         Some(r) => r.reader(cancel, body),

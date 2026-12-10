@@ -367,3 +367,70 @@ async fn open_blob_check_failed() {
         format!("peer {addr}: blob f: range offset 0 length 2: consumer checksum does not match")
     );
 }
+
+// Slash revisions (e.g. refs/pr/1) are percent-escaped in manifest, open_blob,
+// and relay_blob so they do not split across route segments.
+#[tokio::test]
+async fn peer_client_escapes_slash_revisions() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let addr = serve({
+        let seen = Arc::clone(&seen);
+        move |r: Req| {
+            seen.lock().expect("lock").push(r.target.clone());
+            if r.target.starts_with("/manifest/") {
+                let body = br#"{"model":"org/m","revision":"refs/pr/1","files":[]}"#;
+                return Resp::new(200, body.to_vec());
+            }
+            if r.target.starts_with("/blob/") {
+                return Resp::new(200, b"ok".to_vec());
+            }
+            Resp::new(404, Vec::new())
+        }
+    })
+    .await;
+    let c = PeerClient::new(None);
+    let m = c
+        .manifest(&Ctx::default(), &addr, "org/m", "refs/pr/1")
+        .await
+        .expect("manifest");
+    assert_eq!(
+        (m.model.as_str(), m.revision.as_str()),
+        ("org/m", "refs/pr/1")
+    );
+    let f = c
+        .open_blob(
+            &Ctx::default(),
+            &addr,
+            "org/m",
+            "refs/pr/1",
+            "sub/a.bin",
+            0,
+            0,
+            &[],
+        )
+        .await
+        .expect("open_blob");
+    assert_eq!(read_all(f).await, b"ok");
+    let resp = c
+        .relay_blob(
+            &Ctx::default(),
+            &addr,
+            "org/m",
+            "refs/pr/1",
+            "sub/a.bin",
+            &reqwest::Method::GET,
+            &reqwest::header::HeaderMap::new(),
+        )
+        .await
+        .expect("relay_blob");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let seen = seen.lock().expect("lock").clone();
+    assert_eq!(
+        seen,
+        vec![
+            "/manifest/org%2Fm/refs%2Fpr%2F1",
+            "/blob/org%2Fm/refs%2Fpr%2F1/sub/a.bin",
+            "/blob/org%2Fm/refs%2Fpr%2F1/sub/a.bin",
+        ]
+    );
+}

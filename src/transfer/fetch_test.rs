@@ -555,3 +555,35 @@ fn fetch_file_is_send() {
     let f = fetch_file(&ctx, &st, "m", "r1", &fm, &rs, &fetchers, &opts);
     assert_send(&f);
 }
+
+// When opts.wait is cancelled while self.ctx is uncancelled (pull-through),
+// workers exit on acquire error without launching new transfers even if slots
+// are free.
+#[tokio::test]
+async fn worker_stops_on_canceled_wait_without_fetching() {
+    let _s = setup();
+    let (_d, st) = temp_store();
+    let content = b"0123456789abcdef";
+    let fm = build_manifest_file("a.bin", content, 4);
+    let m = manifest(vec![fm.clone()]);
+    let rs = rs_of(&m);
+    let src = FakeFetcher::new(content, content.len() as i64);
+    let lim = Arc::new(Limiter::new(2));
+    let wait = Ctx::default();
+    wait.cancel.cancel();
+    let opts = Options {
+        limit: Some(lim),
+        wait: Some(wait),
+        ..Options::default()
+    };
+    let err = fetch(&st, &fm, &rs, vec![src.clone()], opts)
+        .await
+        .expect_err("cancelled wait must fail");
+    assert!(err.is_context(), "err = {err}");
+    assert_eq!(
+        src.calls(),
+        0,
+        "worker started {} fetches after wait was cancelled",
+        src.calls()
+    );
+}

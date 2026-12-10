@@ -1,19 +1,16 @@
 //! The in-order whole-file sha256 taken as runs stream in, and the memory
-//! bound on runs that land ahead of it. Port of `whole.go`.
+//! bound on runs that land ahead of it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use super::lock;
 use super::stats::{Stats, add_since};
 use crate::store::FileManifest;
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Bounds the memory runs that land ahead of their file's in-order
 /// whole-file hash wait in until it reaches them. Every transfer given the
@@ -65,11 +62,11 @@ impl Drop for ReorderBuf {
 const NO_HOLE: usize = usize::MAX;
 
 /// The sha256 of a file's first segments, taken from the bytes as they
-/// stream in rather than read back from the store: on a network store
-/// that read crosses the link the origin download uses (#52). It advances
-/// in file order. A run that starts where it stands is hashed as it
-/// streams; one that lands ahead waits in memory (Reorder) until it gets
-/// there. `finish_file` reads from the store only what it did not reach.
+/// stream in rather than read back from the store (avoiding redundant reads
+/// over network storage). It advances in file order. A run that starts where
+/// it stands is hashed as it streams; one that lands ahead waits in memory
+/// (Reorder) until it gets there. `finish_file` reads from the store only
+/// what it did not reach.
 ///
 /// Every byte it hashed is a byte the store holds: a run that lands over
 /// segments it already hashed (fetched again after a drop, or twice at
@@ -95,8 +92,9 @@ struct Inner {
     /// Counts resets; a run streaming into a clone of `h` taken in an
     /// earlier one cannot extend `h`.
     epoch: u64,
-    /// A run at `next` is streaming into a clone of `h`.
-    spec: bool,
+    /// Half-open segment range of the active speculative run streaming into a
+    /// clone of `h`, if any.
+    spec_range: Option<(usize, usize)>,
     /// Runs streaming now.
     writing: usize,
     /// The first segment at or after `next` that was written without
@@ -138,7 +136,7 @@ pub(crate) fn whole_for(path: &Path, fm: &FileManifest) -> Option<Arc<WholeHash>
             h: Sha256::new(),
             next: 0,
             epoch: 0,
-            spec: false,
+            spec_range: None,
             writing: 0,
             hole: NO_HOLE,
             pending: BTreeMap::new(),
@@ -220,8 +218,8 @@ impl WholeHash {
             stats: Arc::clone(stats),
             finished: false,
         };
-        if first == g.next && !g.spec {
-            g.spec = true;
+        if first == g.next && g.spec_range.is_none() {
+            g.spec_range = Some((first, first + n));
             r.spec = true;
             r.epoch = g.epoch;
             r.h = Some(g.h.clone());
@@ -363,7 +361,7 @@ impl WholeRun {
             let mut g = lock(&w.inner);
             g.writing -= 1;
             if self.spec {
-                g.spec = false;
+                g.spec_range = None;
             }
             if self
                 .buf
@@ -372,13 +370,21 @@ impl WholeRun {
             {
                 self.buf = None;
             }
+            // Any run (even a failed one) may have written bytes to disk over
+            // segments already hashed, buffered ahead, or currently being
+            // hashed speculatively. Reset before branching on `ok` so
+            // `finish_file` re-reads from disk rather than trusting stale hash
+            // state.
+            let overlaps_spec = g
+                .spec_range
+                .is_some_and(|(sf, se)| self.first < se && sf < self.end);
+            if self.first < g.next || g.overlaps_pending(self.first, self.end) || overlaps_spec {
+                g.reset();
+            }
             if !ok {
                 self.buf = None;
                 g.settle();
             } else {
-                if self.first < g.next || g.overlaps_pending(self.first, self.end) {
-                    g.reset(); // bytes it hashed, or holds, were written again.
-                }
                 if self.h.is_some() && self.epoch == g.epoch && self.first == g.next {
                     if let Some(h) = self.h.take() {
                         g.h = h;

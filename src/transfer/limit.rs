@@ -1,12 +1,12 @@
-//! Transfer slots, admitted by priority. Port of `limit.go`.
+//! Transfer slots, admitted by priority.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 use tokio::sync::oneshot;
 
-use super::{Ctx, Error};
+use super::{Ctx, Error, lock};
 
 /// Bounds how many transfers run at once on a node, and admits the
 /// waiting transfer with the highest priority first (the oldest among
@@ -44,13 +44,16 @@ impl Limiter {
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.inner)
     }
 
     /// Waits for a slot, or for `ctx` to end. The caller gives back a slot
     /// it got with [`Limiter::release`]. A wait that is dropped leaves the
     /// queue, passing on a slot granted meanwhile.
     pub async fn acquire(&self, ctx: &Ctx, priority: i64) -> Result<(), Error> {
+        if let Some(e) = ctx.err() {
+            return Err(e);
+        }
         let (key, rx) = {
             let mut g = self.lock();
             if g.used < self.size && g.waiting.is_empty() {
@@ -89,6 +92,12 @@ impl Limiter {
     /// Gives back a slot, to the highest-priority waiter if there is one.
     pub fn release(&self) {
         release_locked(&mut self.lock());
+    }
+
+    /// Number of callers currently queued waiting for a slot.
+    #[cfg(test)]
+    pub fn waiting_count(&self) -> usize {
+        self.lock().waiting.len()
     }
 }
 
@@ -235,5 +244,23 @@ mod tests {
         assert!(l.lock().waiting.is_empty(), "a dropped wait stayed queued");
         l.release();
         assert_eq!(l.lock().used, 0);
+    }
+
+    // Fast path must honor an already-cancelled context without taking a slot.
+    #[tokio::test]
+    async fn limiter_acquire_rejects_canceled_fast_path() {
+        let l = Limiter::new(2);
+        let ctx = Ctx::default();
+        ctx.cancel.cancel();
+        let err = l
+            .acquire(&ctx, 10)
+            .await
+            .expect_err("already-cancelled ctx must not acquire a free slot");
+        assert!(err.is_context(), "err = {err}");
+        assert_eq!(
+            l.lock().used,
+            0,
+            "cancelled fast-path acquire leaked a slot"
+        );
     }
 }

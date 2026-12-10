@@ -167,3 +167,47 @@ fn reorder_bounds_runs_ahead() {
         "reorder bytes free after every run ended"
     );
 }
+
+// A failed run that overlaps already-hashed, buffered-ahead, or speculative
+// segments must reset WholeHash so finish_file re-reads from disk rather than
+// certifying corrupted bytes.
+#[test]
+fn failed_overlapping_run_resets_whole_hash() {
+    let fm = build_manifest_file("a.bin", CONTENT, 4);
+    let stats = Arc::new(Stats::default());
+    let reorder = Arc::new(Reorder::new(100));
+
+    // Case 1: failed run overlaps already-hashed [0, g.next).
+    let path1 = Path::new("FailedOverlap/already_hashed");
+    let w1 = whole_for(path1, &fm).expect("whole");
+    let _e1 = w1.expect(&ALL, &[]);
+    stream_runs(&w1, CONTENT, Some(&reorder), &[0, 1], &[0, 1]);
+    let mut bad = w1.begin(0, 1, 4, Some(&reorder), &stats);
+    bad.write(b"XXXX");
+    bad.done(false);
+    check_taken(path1, &fm, CONTENT, 0);
+
+    // Case 2: failed run overlaps a pending buffered-ahead run.
+    let path2 = Path::new("FailedOverlap/pending");
+    let w2 = whole_for(path2, &fm).expect("whole");
+    let _e2 = w2.expect(&ALL, &[]);
+    stream_runs(&w2, CONTENT, Some(&reorder), &[1], &[1]);
+    let mut bad = w2.begin(1, 1, 4, Some(&reorder), &stats);
+    bad.write(b"XXXX");
+    bad.done(false);
+    stream_runs(&w2, CONTENT, Some(&reorder), &[0], &[0]);
+    // Segment 1 was discarded when the overlapping run failed, so only seg 0 is hashed.
+    check_taken(path2, &fm, CONTENT, 4);
+
+    // Case 3: failed run overlaps an active speculative run at g.next.
+    let path3 = Path::new("FailedOverlap/speculative");
+    let w3 = whole_for(path3, &fm).expect("whole");
+    let _e3 = w3.expect(&ALL, &[]);
+    let mut spec = w3.begin(0, 2, 8, Some(&reorder), &stats);
+    spec.write(&CONTENT[0..8]);
+    let mut bad = w3.begin(1, 1, 4, Some(&reorder), &stats);
+    bad.write(b"XXXX");
+    bad.done(false);
+    spec.done(true);
+    check_taken(path3, &fm, CONTENT, 0);
+}

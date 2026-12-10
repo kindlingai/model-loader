@@ -679,7 +679,7 @@ async fn pull_through_priority() {
     pf.root.manifest(&ctx, "glm", "r1").await.expect("Manifest");
     pf.root.pull_limit.acquire(&ctx, 0).await.expect("acquire"); // every slot busy
     let mut tasks = Vec::new();
-    for (start, prio) in [(0, "0"), (20, "10")] {
+    for (idx, (start, prio)) in [(0, "0"), (20, "10")].into_iter().enumerate() {
         let url = format!("{}/blob/glm/r1/a.bin", pf.root_ts.url);
         tasks.push(tokio::spawn(async move {
             let _ = client()
@@ -689,7 +689,14 @@ async fn pull_through_priority() {
                 .send()
                 .await;
         }));
-        tokio::time::sleep(Duration::from_millis(50)).await; // queue in this order
+        let want_waiters = idx + 1;
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                pf.root.pull_limit.waiting_count() == want_waiters
+            })
+            .await,
+            "timed out waiting for {want_waiters} pull waiters to queue"
+        );
     }
     pf.root.pull_limit.release();
     for t in tasks {
@@ -699,6 +706,43 @@ async fn pull_through_priority() {
     assert!(
         order.len() == 2 && order[0] == "bytes=20-29",
         "origin fetches in order {order:?}, want the priority-10 range first"
+    );
+}
+
+/// Deleting a request removes its cached `ResolvedNeed` from `Daemon::needs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_request_evicts_cached_need() {
+    let _c = chunk1();
+    let content = pattern(20, b'd');
+    let (_dir, st) = temp_store();
+    let _mf = seed_files(&st, "glm", 10, &[("a.bin", &content)]);
+    let req_dir = temp_dir();
+    let (reqs, _) = request::Registry::open(req_dir.path()).expect("open");
+    let mut c = config(
+        "n1",
+        &["peer"],
+        &st,
+        vec![unused_model("glm")],
+        Selection::default(),
+        static_peers(&[]),
+    );
+    c.requests = Some(reqs);
+    let d = Daemon::new(c);
+    d.put_request(Request {
+        name: "ephemeral".into(),
+        pieces: Pieces {
+            model: "glm".into(),
+            include: vec!["a.bin".into()],
+            ..Pieces::default()
+        },
+        ..Request::default()
+    })
+    .expect("put_request");
+    assert!(lock(&d.needs).contains_key("ephemeral"));
+    assert!(d.delete_request("ephemeral").expect("delete"));
+    assert!(
+        !lock(&d.needs).contains_key("ephemeral"),
+        "delete_request leaked entry in Daemon::needs"
     );
 }
 

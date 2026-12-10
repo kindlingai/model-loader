@@ -1,15 +1,14 @@
-//! Relay mode: serving ranges this node does not hold from nodes it relays
-//! for. Port of `relay.go`.
+//! Relay mode: serving ranges this node does not hold from nodes it relays for.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ::http::{HeaderMap, Method, StatusCode};
 use futures_util::future::BoxFuture;
-use http::{HeaderMap, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::gohttp::{ByteStream, DoneFn, OnDrop, Reply, Request};
+use super::http::{ByteStream, DoneFn, OnDrop, Reply, Request};
 use super::{Error, FileSegments, HEADER_SEGMENT_SHA256, HEADER_SEGMENT_TRUST, Server};
 use crate::catalog::nullable;
 
@@ -35,8 +34,7 @@ pub struct RelayedHolder {
     pub files: BTreeMap<String, FileSegments>,
 }
 
-/// A relayed node's answer to a blob request: Go's `*http.Response` as the
-/// relay uses it.
+/// An upstream peer's response to a relayed blob request.
 pub struct RelayResponse {
     /// 200 or 206.
     pub status: StatusCode,
@@ -85,9 +83,6 @@ const RELAY_HEADERS: &[&str] = &[
     HEADER_SEGMENT_SHA256,
     HEADER_SEGMENT_TRUST,
 ];
-
-/// How many bytes of one relayed transfer a relay holds at once.
-pub const RELAY_BUFFER: usize = 256 << 10;
 
 impl Server {
     /// Makes the server serve, through `rl`, a blob range it does not

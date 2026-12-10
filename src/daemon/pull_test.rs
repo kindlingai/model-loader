@@ -531,17 +531,158 @@ async fn new_checksum_for_truncated_file() {
 }
 
 /// A root builds a manifest it does not hold to the end even when the peer
-/// that asked gives up, and saves it, so the next asking finds it rather
-/// than starting the build over.
+/// that asked gives up mid-flight, while returning promptly to the cancelled
+/// initiator rather than blocking shutdown.
 #[tokio::test(flavor = "multi_thread")]
 async fn lazy_manifest_outlives_the_asker() {
     let _c = chunk1();
     let w = pattern(20, b'w');
     let f = PullFleet::new(&[("w.bin", &w)], None).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (e2, r2) = (entered.clone(), release.clone());
+    f.origin.set_on_manifest(move || {
+        let (e, r) = (e2.clone(), r2.clone());
+        Box::pin(async move {
+            e.notify_one();
+            r.notified().await;
+        })
+    });
     let cancel = CancellationToken::new();
+    let root = f.root.clone();
+    let c2 = cancel.clone();
+    let req = tokio::spawn(async move { root.manifest(&Ctx::new(c2), "glm", "r1").await });
+    entered.notified().await;
     cancel.cancel();
-    let _ = f.root.manifest(&Ctx::new(cancel), "glm", "r1").await;
-    f.root_st
-        .load_manifest("glm", "r1")
-        .expect("no manifest saved after the asker went away");
+    let res = tokio::time::timeout(Duration::from_secs(2), req)
+        .await
+        .expect("initiating caller must return promptly on cancel")
+        .expect("join");
+    assert!(res.is_err(), "cancelled initiator should receive an error");
+    release.notify_one();
+    assert!(
+        eventually(Duration::from_secs(5), || {
+            f.root_st.load_manifest("glm", "r1").is_ok()
+        })
+        .await,
+        "manifest was not saved after the asker went away"
+    );
+}
+
+/// A panicking flight cleans up its key via drop guard so subsequent callers
+/// do not stay wedged on a dead entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn flights_once_panic_cleans_up_key() {
+    let flights: Arc<super::pull::Flights<i32>> = Arc::default();
+    let err = flights
+        .once(&Ctx::default(), "k", || async {
+            panic!("boom");
+        })
+        .await
+        .expect_err("panicking flight must error");
+    assert!(err.to_string().contains("panicked"), "err = {err}");
+    let got = flights
+        .once(&Ctx::default(), "k", || async { Ok(42) })
+        .await
+        .expect("subsequent call after panic must succeed");
+    assert_eq!(got, 42);
+}
+
+/// `rev_state` must not resurrect a retired revision whose manifest was removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn rev_state_does_not_resurrect_retired_revision() {
+    let _c = chunk1();
+    let w = pattern(20, b'r');
+    let (_dir, st) = temp_store();
+    let mf = seed_files(&st, "glm", 10, &[("w.bin", &w)]);
+    let d = Daemon::new(config(
+        "n1",
+        &["peer"],
+        &st,
+        vec![],
+        crate::catalog::Selection::default(),
+        static_peers(&[]),
+    ));
+    let paths: Vec<&str> = mf.files.iter().map(|f| f.path.as_str()).collect();
+    st.remove_revision(&mf.model, &mf.revision, &paths)
+        .expect("remove revision");
+    let err = d
+        .rev_state(&mf)
+        .expect_err("rev_state must fail after manifest removal");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        !super::lock(&d.states).contains_key(&crate::want::key(&mf.model, &mf.revision)),
+        "retired revision was resurrected in Daemon::states"
+    );
+}
+
+/// `claim_segments` locks `self.claims` before snapshotting `segments_done`,
+/// so a concurrent pull finishing a segment and releasing its claim can never
+/// be missed by another caller (preventing `-dedup=copy` from overwriting a
+/// newly held file).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_segments_is_atomic_with_mark_and_release() {
+    let _c = chunk1();
+    let w = pattern(20, b'c');
+    let (_dir, st) = temp_store();
+    let mf = Arc::new(seed_files(&st, "glm", 10, &[("w.bin", &w)]));
+    let d = Daemon::new(config(
+        "n1",
+        &["root"],
+        &st,
+        vec![],
+        crate::catalog::Selection::default(),
+        static_peers(&[]),
+    ));
+    let fm = mf.files[0].clone();
+    let seg0_sha = sha_hex(&w[..10]);
+    for _ in 0..200 {
+        let rs = Arc::new(crate::store::RevisionState::new(&mf));
+        let file = "glm@r1\x00w.bin";
+        let (mine, _) = d.claim_segments(file, &fm, &rs, &[true, false]);
+        let mine = mine.expect("initial claim");
+        let (d1, fm1, rs1, sha) = (d.clone(), fm.clone(), rs.clone(), seg0_sha.clone());
+        let releaser = tokio::task::spawn_blocking(move || {
+            rs1.mark_segment(&fm1, 0, &sha, TRUST_ORIGIN);
+            d1.release_segments(file, &mine);
+        });
+        let (d2, fm2, rs2) = (d.clone(), fm.clone(), rs.clone());
+        let observer = tokio::task::spawn_blocking(move || {
+            let (m, theirs) = d2.claim_segments(file, &fm2, &rs2, &[true, true]);
+            if let Some(ref m) = m {
+                d2.release_segments(file, m);
+            }
+            (m, theirs.len())
+        });
+        releaser.await.expect("releaser");
+        let (m, theirs_len) = observer.await.expect("observer");
+        // Observer must see EITHER the in-flight claim (`theirs_len == 1`) OR
+        // segment 0 already held (`m[0] == false`), NEVER claim segment 0 itself!
+        assert!(
+            theirs_len == 1 || m.as_ref().is_none_or(|v| !v[0]),
+            "TOCTOU race: observer claimed segment 0 after it was held (mine={m:?}, theirs={theirs_len})"
+        );
+    }
+}
+
+/// Cancelled `pull_sources` must not poison the cache, and concurrent misses
+/// deduplicate through `Flights::once`.
+#[tokio::test(flavor = "multi_thread")]
+async fn pull_sources_cancel_and_dedup() {
+    let _c = chunk1();
+    let w = pattern(20, b's');
+    let f = PullFleet::new(&[("w.bin", &w)], None).await;
+    let mf = f
+        .root
+        .manifest(&Ctx::default(), "glm", "r1")
+        .await
+        .expect("manifest");
+    let m = f.root.catalog_model("glm", "r1").expect("model");
+    let canceled = Ctx::default();
+    canceled.cancel.cancel();
+    let _ = f.root.pull_sources(&canceled, &m, &mf).await;
+    assert!(
+        super::lock(&f.root.pull_srcs).is_empty(),
+        "cancelled pull_sources poisoned cache"
+    );
 }

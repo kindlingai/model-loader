@@ -1,19 +1,20 @@
-//! GET /blob/{model}/{revision}/{path}. Port of `blob.go`.
+//! `GET /blob/{model}/{revision}/{path}` handler.
 
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
+use ::http::{Method, StatusCode};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream;
-use http::{Method, StatusCode};
 
-use super::gohttp::{OnDrop, Reply, Request};
+use super::http::{OnDrop, Reply, Request};
 use super::{
     HEADER_NO_PULL, HEADER_PRIORITY, HEADER_RANGE_XXH64, HEADER_SEGMENT_SHA256,
-    HEADER_SEGMENT_TRUST, MAX_CLAIM_SEGMENTS, Server, blocking, with_priority,
+    HEADER_SEGMENT_TRUST, MAX_CLAIM_SEGMENTS, Server, blocking, valid_model, valid_rel_path,
+    valid_revision, with_priority,
 };
 use crate::store::{FileManifest, Manifest, RevisionState, Store, parse_checks};
 
@@ -30,7 +31,7 @@ impl Server {
     pub(crate) async fn handle_blob(&self, r: &Request) -> Reply {
         let mut done = None;
         let reply = self.blob(r, &mut done).await;
-        // Go's deferred BeginUse(...)(): once the response is written.
+        // Release the in-use guard only once the response finishes streaming.
         reply.keep(done)
     }
 
@@ -40,6 +41,9 @@ impl Server {
             r.path_value("revision"),
             r.path_value("path"),
         );
+        if !valid_model(model) || !valid_revision(revision) || !valid_rel_path(rel_path) {
+            return Reply::error("invalid blob path", StatusCode::BAD_REQUEST);
+        }
         let manifest = match self.load_manifest(model, revision).await {
             Ok(m) => m,
             Err(_) => return self.relay_or_not_found(r, model, revision, rel_path).await,
@@ -129,7 +133,12 @@ impl Server {
             }
         }
 
-        if !state.range_ready(&fm, start, end + 1) {
+        let ready = if fm.size == 0 {
+            state.view(&fm, |fs| fs.complete)
+        } else {
+            state.range_ready(&fm, start, end + 1)
+        };
+        if !ready {
             return range_not_satisfiable(fm.size);
         }
         let st = self.store.clone();
@@ -175,6 +184,7 @@ impl Server {
             rep.set_header(HEADER_SEGMENT_SHA256, &sums.join(","));
             rep.set_header(HEADER_SEGMENT_TRUST, &trusts.join(","));
         }
+        rep.set_header("Content-Type", "application/octet-stream");
         rep.set_header("Accept-Ranges", "bytes");
         rep.set_header("Content-Length", &length.to_string());
         if has_range {
@@ -215,9 +225,8 @@ fn read_at(f: &File, off: i64, n: usize) -> io::Result<Bytes> {
     Ok(Bytes::from(buf))
 }
 
-/// `length` bytes of `f` from `off`, read in [`READ_SIZE`] pieces off the
-/// async threads. A file that ends early ends the stream with an error,
-/// as Go's response then falls short of its Content-Length.
+/// `length` bytes of `f` from `off`, read in [`READ_SIZE`] chunks off the
+/// async threads. A truncated file terminates the stream with an error.
 fn file_stream(f: File, off: i64, length: i64) -> super::ByteStream {
     let f = Arc::new(f);
     stream::unfold((f, off, length), |(f, off, left)| async move {
@@ -313,7 +322,12 @@ pub(crate) fn parse_range(header: &str, size: i64) -> Result<(i64, i64, bool), S
         return Err(format!("malformed range {header:?}"));
     };
     if a.is_empty() {
-        // Suffix range "bytes=-N": the last N bytes.
+        // Suffix range "bytes=-N": the last N bytes (unsatisfiable on a 0-byte file).
+        if size <= 0 {
+            return Err(format!(
+                "unsatisfiable suffix range on empty file {header:?}"
+            ));
+        }
         return match b.parse::<i64>() {
             Ok(n) if n > 0 => Ok(((size - n).max(0), size - 1, true)),
             _ => Err(format!("malformed suffix range {header:?}")),

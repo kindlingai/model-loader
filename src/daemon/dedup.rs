@@ -1,4 +1,5 @@
-//! Content dedup (kindlingai/model-loader#38). Port of `dedup.go`.
+//! Content deduplication: copying whole files already held in another
+//! revision with the same size and sha256 instead of refetching.
 //!
 //! With `Config::dedup`, a node about to fetch a whole file first looks for
 //! a file of the same size and sha256 that a revision in its store holds
@@ -137,10 +138,6 @@ impl Daemon {
                         t.mf.revision,
                         tfm.path
                     );
-                    *lock(&self.mu)
-                        .reused
-                        .entry(want::key(&m.name, &m.revision))
-                        .or_insert(0) += fm.size;
                     return Some(sums);
                 }
             }
@@ -160,7 +157,7 @@ impl Daemon {
         // Marked as being written, so eviction and retiring leave the twin
         // alone; checked whole only after, so one evicted just before is
         // seen.
-        let _writing = self.writing(&t.mf.model, &t.mf.revision, tfm);
+        let _writing = self.writing_blocking(&t.mf.model, &t.mf.revision, tfm);
         // Retired since twins read it: rev_state would cache an empty state
         // for it, which a later download of the same revision would use.
         if !self.store.has_manifest(&t.mf.model, &t.mf.revision) {
@@ -307,6 +304,10 @@ impl Daemon {
             return Ok(false); // a segment was dropped meanwhile: fetch it.
         }
         self.store.save_state(rs).map_err(|e| io_err(&e))?;
+        *lock(&self.mu)
+            .reused
+            .entry(want::key(&m.name, &m.revision))
+            .or_insert(0) += fm.size;
         Ok(true)
     }
 

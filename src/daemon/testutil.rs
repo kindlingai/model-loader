@@ -421,7 +421,10 @@ pub(super) struct OriginState {
     pub(super) delay: Mutex<Duration>,
     pub(super) digest: Mutex<Option<Digest>>,
     pub(super) on_range: Mutex<Option<OnRange>>,
+    pub(super) on_manifest: Mutex<Option<OnManifest>>,
 }
+
+pub(super) type OnManifest = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Go's `fakeOrigin`: a plain HTTP model source (manifest.json plus files,
 /// with Range support) that counts what it serves.
@@ -450,6 +453,7 @@ impl FakeOrigin {
             delay: Mutex::new(Duration::ZERO),
             digest: Mutex::new(None),
             on_range: Mutex::new(None),
+            on_manifest: Mutex::new(None),
         });
         let s = st.clone();
         let ts = serve(handler(move |req| {
@@ -467,6 +471,13 @@ impl FakeOrigin {
         *lock(&self.on_range) = Some(Arc::new(f));
     }
 
+    pub(super) fn set_on_manifest(
+        &self,
+        f: impl Fn() -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) {
+        *lock(&self.on_manifest) = Some(Arc::new(f));
+    }
+
     pub(super) fn set_digest(&self, f: impl Fn(&str, &str) -> String + Send + Sync + 'static) {
         *lock(&self.digest) = Some(Arc::new(f));
     }
@@ -481,6 +492,10 @@ impl OriginState {
         let p = req.uri.path().trim_start_matches('/').to_string();
         if p == "manifest.json" {
             self.manifests.fetch_add(1, Ordering::SeqCst);
+            let hook = lock(&self.on_manifest).clone();
+            if let Some(f) = hook {
+                f().await;
+            }
             let digest = lock(&self.digest).clone();
             let files: Vec<serde_json::Value> = self
                 .files
@@ -704,9 +719,12 @@ pub(super) fn check_held(st: &Store, path: &str, content: &[u8], want: &[bool], 
     }
 }
 
-/// An HTTP client for tests.
+/// A shared HTTP client for tests (avoids repeated macOS Keychain native-root loads).
 pub(super) fn client() -> reqwest::Client {
-    reqwest::Client::builder().build().expect("client")
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| reqwest::Client::builder().build().expect("client"))
+        .clone()
 }
 
 /// Go's `blobGet`: GETs [start, end) of glm@r1's path from addr, with

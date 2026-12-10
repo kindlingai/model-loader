@@ -1,5 +1,4 @@
-//! `TCP_USER_TIMEOUT` on peer connections. Port of `usertimeout_linux.go`
-//! and `usertimeout_other.go`.
+//! `TCP_USER_TIMEOUT` configuration on peer HTTP connections.
 
 use std::time::Duration;
 

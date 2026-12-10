@@ -1,6 +1,5 @@
 //! A root's pull-through: publishing manifests from the origin's file
-//! list and fetching what peers ask for, once per segment. Port of
-//! `pull.go`.
+//! list and fetching what peers ask for, once per segment.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -13,7 +12,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::peer::Sources;
+use super::peer::{AVAILABILITY_TIMEOUT, Sources};
 use super::{Daemon, Error, blocking, io_err, join_all_tasks, lock};
 use crate::catalog::Model;
 use crate::server;
@@ -22,9 +21,8 @@ use crate::transfer::{self, Ctx, WanFetcher};
 use crate::want;
 
 /// Caps how many segments a root fetches from origins at once for
-/// pull-through. Every pull reuses the source's kept-alive connections;
-/// one connection per range flooded cluster DNS and conntrack in gr8
-/// (kindlingai/gr8#147).
+/// pull-through, reusing kept-alive connections to avoid flooding cluster
+/// DNS and conntrack.
 pub(super) const DEFAULT_PULL_WORKERS: usize = 4;
 
 /// Bounds one segment's fetch from the origin, from when it has a pull
@@ -49,6 +47,9 @@ const MAX_CHECK_SPAN: i64 = 1 << 30;
 /// segment.
 const PULL_SOURCES_TTL: Duration = Duration::from_secs(10);
 
+/// Maximum cached entries retained in `Daemon::pull_srcs`.
+const MAX_CACHED_PULL_SRCS: usize = 256;
+
 /// How much memory the runs of a root's pull-through that land ahead of
 /// their file's in-order whole-file hash may hold in all (see
 /// `transfer::Reorder`): four 64 MiB runs. It does not grow with
@@ -59,10 +60,9 @@ pub(super) const REORDER_BYTES: i64 = 4 * DEFAULT_SEGMENT_SIZE;
 /// The result of one call, once it is in.
 type Flight<T> = watch::Receiver<Option<Result<T, Error>>>;
 
-/// In-flight calls later callers wait on (Go's `once`): two peers asking
-/// a root for the same range at once cause one fetch from the origin. A
-/// call runs in a task of its own, so its first caller going away does not
-/// end it.
+/// Deduplicates in-flight calls by key: concurrent callers share one spawned
+/// task so the initiating caller disconnecting does not abort work other
+/// waiters depend on.
 pub(super) struct Flights<T> {
     calls: Mutex<HashMap<String, Flight<T>>>,
 }
@@ -75,11 +75,30 @@ impl<T> Default for Flights<T> {
     }
 }
 
+/// Removes a flight's key from `Flights::calls` on drop, including on panic.
+struct FlightCleanup<T> {
+    flights: Arc<Flights<T>>,
+    key: String,
+    own: Flight<T>,
+}
+
+impl<T> Drop for FlightCleanup<T> {
+    fn drop(&mut self) {
+        let mut calls = lock(&self.flights.calls);
+        if calls
+            .get(&self.key)
+            .is_some_and(|r| r.same_channel(&self.own))
+        {
+            calls.remove(&self.key);
+        }
+    }
+}
+
 impl<T: Clone + Send + Sync + 'static> Flights<T> {
-    /// Runs the future `make` returns for key unless a call for key is in
-    /// flight, in which case it waits for that call and returns its result.
-    /// A call that failed on its own clock (a deadline) is not taken as the
-    /// answer for another caller still waiting: that caller runs it again.
+    /// Runs `make()` for `key` unless a call for `key` is already in flight,
+    /// in which case waits for that call. Any caller (including the initiator)
+    /// returns immediately if its `ctx` ends. A call that failed on its own
+    /// deadline is retried by joiners whose `ctx` is still active.
     pub(super) async fn once<F, Fut>(
         self: &Arc<Self>,
         ctx: &Ctx,
@@ -91,6 +110,9 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
     {
         loop {
+            if let Some(e) = ctx.err() {
+                return Err(e.into());
+            }
             let (mut rx, mine) = {
                 let mut calls = lock(&self.calls);
                 match calls.get(key) {
@@ -101,26 +123,17 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
                         let (me, key, fut) = (self.clone(), key.to_string(), make());
                         let own = rx.clone();
                         tokio::spawn(async move {
+                            let cleanup = FlightCleanup {
+                                flights: me,
+                                key,
+                                own,
+                            };
                             let v = fut.await;
-                            let mut calls = lock(&me.calls);
-                            if calls.get(&key).is_some_and(|r| r.same_channel(&own)) {
-                                calls.remove(&key);
-                            }
-                            drop(calls);
+                            drop(cleanup);
                             let _ = tx.send(Some(v));
                         });
                         (rx, true)
                     }
-                }
-            };
-            // The caller that made the call waits for it whatever its own
-            // ctx says, as Go's runs it inline; the others give up with
-            // their ctx.
-            let give_up = async {
-                if mine {
-                    std::future::pending().await
-                } else {
-                    ctx.done().await
                 }
             };
             tokio::select! {
@@ -138,7 +151,7 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
                     }
                     return v;
                 }
-                e = give_up => return Err(e.into()),
+                e = ctx.done() => return Err(e.into()),
             }
         }
     }
@@ -164,20 +177,23 @@ impl Drop for ClaimGuard<'_> {
 }
 
 impl Daemon {
-    /// The one RevisionState this node keeps for m's revision, loading it
-    /// from the store the first time. Everything that fetches into a
-    /// revision shares it, so concurrent fetches never save over each other.
+    /// Returns the shared [`RevisionState`] for `m`, loading it on first access.
+    /// Verifies the manifest still exists under `state_load_mu` so a concurrent
+    /// `/blob` or `/segments` call cannot resurrect a retired revision in cache.
     pub(super) fn rev_state(&self, m: &Manifest) -> std::io::Result<Arc<RevisionState>> {
         let key = want::key(&m.model, &m.revision);
         if let Some(rs) = lock(&self.states).get(&key) {
             return Ok(rs.clone());
         }
-        // Loaded outside states, so a slow load does not hold up begin_use;
-        // under state_load_mu, so a retire cannot remove the files between
-        // the load and the insert.
         let _load = lock(&self.state_load_mu);
         if let Some(rs) = lock(&self.states).get(&key) {
             return Ok(rs.clone());
+        }
+        if !self.store.has_manifest(&m.model, &m.revision) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("manifest {}@{} not found", m.model, m.revision),
+            ));
         }
         let rs = Arc::new(self.store.load_state(m)?);
         lock(&self.states).insert(key, rs.clone());
@@ -193,11 +209,8 @@ impl Daemon {
             .cloned()
     }
 
-    /// Go's `Manifest` (server.Puller). A root that has no manifest for a
-    /// catalog model publishes one from the origin's file list, with no
-    /// segment hashes, so that peers can fetch parts of it through this
-    /// root. A model it wants whole is published the same way, before it is
-    /// downloaded.
+    /// Publishes a manifest from the origin's file list (without segment hashes)
+    /// when a catalog model has no local manifest yet.
     pub(super) async fn manifest(
         &self,
         ctx: &Ctx,
@@ -210,7 +223,7 @@ impl Daemon {
         if !self.is_wan_eligible() {
             return Err(Error::not_pullable());
         }
-        if let Ok(mf) = self.store.load_manifest(name, revision) {
+        if let Ok(mf) = self.load_manifest_async(name, revision).await {
             return Ok(Arc::new(mf));
         }
         let key = format!("manifest {}", want::key(name, revision));
@@ -218,13 +231,9 @@ impl Daemon {
             .once(ctx, &key, || {
                 let (d, m, ctx) = (self.arc(), m.clone(), ctx.clone());
                 async move {
-                    if let Ok(mf) = d.store.load_manifest(&m.name, &m.revision) {
+                    if let Ok(mf) = d.load_manifest_async(&m.name, &m.revision).await {
                         return Ok(Arc::new(mf));
                     }
-                    // The asking peer gives up at its manifest timeout, and a
-                    // slow origin may take longer. Bound to the asker, the
-                    // build would start over at each asking and never finish,
-                    // so it runs on its own clock and is saved for the next.
                     let (bctx, _cancel) = ctx.without_cancel().with_timeout(LAZY_MANIFEST_TIMEOUT);
                     d.publish_lazy_manifest(&bctx, &m).await
                 }
@@ -266,7 +275,7 @@ impl Daemon {
             mf.files.push(fm);
         }
         mf.validate().map_err(Error::other)?;
-        self.store.save_manifest(&mf).map_err(|e| {
+        let mf = self.save_manifest_async(mf).await.map_err(|e| {
             Error::other(format!(
                 "save manifest: {}",
                 crate::catalog::gofmt::os_error(&e)
@@ -347,7 +356,7 @@ impl Daemon {
             mark(&mut segs, c.offset, c.offset + c.length);
             used.push(*c);
         }
-        let rs = self.rev_state(&mf).map_err(|e| io_err(&e))?;
+        let rs = self.rev_state_async(&mf).await.map_err(|e| io_err(&e))?;
         // Every segment the pull needs, the range and what its checks span,
         // is in use until it is over, so making room for it cannot evict one
         // of them.
@@ -355,7 +364,7 @@ impl Daemon {
         let _room = self
             .make_room(
                 ctx,
-                super::segment_needs(&mf, &rs, fi, &segs, self.block_size()),
+                super::disk::segment_needs(&mf, &rs, fi, &segs, self.block_size()),
             )
             .await?;
         self.pull_file(ctx, &m, &mf, fi, &segs, &used, self.pull_workers)
@@ -379,7 +388,7 @@ impl Daemon {
         checks: &[RangeCheck],
         workers: usize,
     ) -> Result<(), Error> {
-        let rs = self.rev_state(mf).map_err(|e| io_err(&e))?;
+        let rs = self.rev_state_async(mf).await.map_err(|e| io_err(&e))?;
         let mut srcs = self.pull_sources(ctx, m, mf).await;
         let mut attempt = 0;
         loop {
@@ -420,31 +429,60 @@ impl Daemon {
         }
     }
 
-    /// m's sources for pull-through: LAN nodes, asked with X-No-Pull so they
-    /// serve only what they hold, then the origin.
-    async fn pull_sources(&self, ctx: &Ctx, m: &Model, mf: &Manifest) -> Arc<Sources> {
+    /// Returns `m`'s sources for pull-through (LAN holders with `X-No-Pull`,
+    /// then origin), deduplicating cache misses via `Flights::once` and never
+    /// caching cancelled or timed-out discovery results.
+    pub(super) async fn pull_sources(
+        &self,
+        ctx: &Ctx,
+        m: &Model,
+        mf: &Arc<Manifest>,
+    ) -> Arc<Sources> {
         let key = want::key(&m.name, &m.revision);
         if let Some(c) = lock(&self.pull_srcs).get(&key)
             && c.at.elapsed() < PULL_SOURCES_TTL
         {
             return c.srcs.clone();
         }
-        let peers = self
-            .discoverer()
-            .peers(&ctx.cancel)
-            .await
-            .unwrap_or_default();
-        let mut srcs = self.build_sources(ctx, m, mf, peers).await;
-        srcs.holders_only = true;
-        let srcs = Arc::new(srcs);
-        lock(&self.pull_srcs).insert(
-            key,
-            CachedSources {
-                srcs: srcs.clone(),
-                at: Instant::now(),
-            },
-        );
-        srcs
+        if ctx.err().is_some() {
+            return Arc::new(Sources::default());
+        }
+        let v = self
+            .pull_srcs_calls
+            .once(ctx, &key, || {
+                let (d, m, mf, key, ctx) =
+                    (self.arc(), m.clone(), mf.clone(), key.clone(), ctx.clone());
+                async move {
+                    let (qctx, _cancel) = ctx.without_cancel().with_timeout(AVAILABILITY_TIMEOUT);
+                    let peers_res = d.discoverer().peers(&qctx.cancel).await;
+                    let peers = peers_res.as_ref().cloned().unwrap_or_default();
+                    let mut srcs = d.build_sources(&qctx, &m, &mf, peers).await;
+                    srcs.holders_only = true;
+                    let srcs = Arc::new(srcs);
+                    if qctx.err().is_none() && peers_res.is_ok() {
+                        let mut cache = lock(&d.pull_srcs);
+                        cache.retain(|_, c| c.at.elapsed() < PULL_SOURCES_TTL);
+                        if cache.len() >= MAX_CACHED_PULL_SRCS
+                            && let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, c)| c.at)
+                                .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&oldest);
+                        }
+                        cache.insert(
+                            key,
+                            CachedSources {
+                                srcs: srcs.clone(),
+                                at: Instant::now(),
+                            },
+                        );
+                    }
+                    Ok(srcs)
+                }
+            })
+            .await;
+        v.unwrap_or_else(|_| Arc::new(Sources::default()))
     }
 
     /// m's origin as its only source.
@@ -522,8 +560,10 @@ impl Daemon {
         rs: &RevisionState,
         segs: &[bool],
     ) -> (Option<Vec<bool>>, Vec<CancellationToken>) {
-        let held = rs.view(fm, |fs| fs.segments_done.clone());
+        // Lock `self.claims` before snapshotting `segments_done` so a concurrent
+        // pull cannot mark a segment held and release its claim between the two.
         let mut all = lock(&self.claims);
+        let held = rs.view(fm, |fs| fs.segments_done.clone());
         let mut mine: Option<Vec<bool>> = None;
         let mut theirs = Vec::new();
         for (i, &w) in segs.iter().enumerate() {
@@ -640,7 +680,7 @@ impl Daemon {
         // hold the source connection idle (#49).
         let fm = &mf.files[fi];
         let pctx = ctx.without_cancel().with_no_pull();
-        let _writing = self.writing(&m.name, &m.revision, fm);
+        let _writing = self.writing_async(&m.name, &m.revision, fm).await;
         let opts = transfer::Options {
             need: Some(need),
             order: Some(srcs.order(fm)),

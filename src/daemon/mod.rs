@@ -1,21 +1,18 @@
-//! Port of the Go package `internal/daemon`: the reconcile loop that ties
-//! the catalog, store, source, discovery, and transfer modules together:
-//! for every model a node wants, make sure its manifest and files exist
-//! locally, pulling from LAN peers first and falling back to WAN only when
-//! this node is root-eligible and nobody on the LAN has it yet.
-//!
-//! One submodule per Go file: this file is `daemon.go`; `disk` (budget and
-//! eviction), `pull` (a root's pull-through), `requests` (named local
-//! requests), `peer` (peers and source order), `dedup` (copying a file the
-//! store holds already), `relay` and `pullstats`.
+//! The reconcile loop connecting catalog, store, source, discovery, and
+//! transfer modules: for every model a node wants, ensure its manifest and
+//! files exist locally, pulling from LAN peers first and falling back to WAN
+//! only when this node is root-eligible.
 
 mod dedup;
 mod disk;
+mod evict;
 mod peer;
 mod pull;
 mod pullstats;
+mod reconcile;
 mod relay;
 mod requests;
+mod reserve;
 
 #[cfg(test)]
 mod contract_test;
@@ -56,7 +53,6 @@ mod testutil;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,51 +65,46 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::catalog::gofmt::{os_error, path_error};
+use crate::catalog::gofmt::os_error;
 use crate::catalog::{Catalog, Selection};
 use crate::discovery::Discoverer;
-use crate::logf;
 use crate::request;
-use crate::server::{
-    self, DiskStatus, ModelStatus, SELECTION_PARTIAL, STATE_DOWNLOADING, STATE_ERROR,
-    STATE_PARTIAL, STATE_PENDING, STATE_READY, StatusResponse,
-};
+use crate::server::{self, DiskStatus, ModelStatus, StatusResponse};
 use crate::source;
 use crate::store::{Manifest, RevisionState, Store};
 use crate::transfer::{self, Ctx, Limiter, PeerClient, Rate, Reorder, Stats};
-use crate::want::{self, Need, Want};
+use crate::want::{self, Want};
 
-pub use disk::InUse;
 pub use relay::parse_relay_for;
+pub use reserve::InUse;
 
-use disk::{Reserved, SpaceNeed, segment_needs};
+use disk::{Reserved, Serving};
 use peer::{AVAILABILITY_QUERIES, Sources};
-use pull::{CachedSources, DEFAULT_PULL_WORKERS, Flights, REORDER_BYTES, chunk_workers, lazy};
+use pull::{CachedSources, DEFAULT_PULL_WORKERS, Flights, REORDER_BYTES};
 use relay::CachedRelayed;
-use requests::{FileJob, ResolvedNeed, resolve_each, sort_by_priority};
+use requests::{ResolvedNeed, sort_by_priority};
 
 /// Caps simultaneous segment transfers per node. home-ops hit real OOMs
 /// at 4 concurrent Hugging Face downloads; 2 is a safe default for a box
 /// that may also be serving an LLM workload.
 const DEFAULT_MAX_CONCURRENT_TRANSFERS: usize = 2;
 
-/// What an [`Error`] is, for Go's `errors.Is`. An error joined from
-/// several is each kind any of them is.
+/// Classifies a daemon [`Error`]. Joined errors carry the union of their kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// Go's `server.ErrNotPullable`.
+    /// Model or range is not available for pull-through.
     NotPullable,
-    /// Go's `server.ErrNotRelayed`.
+    /// No relayed peer holds the requested range.
     NotRelayed,
-    /// Wraps `store.ErrCheckFailed`: a consumer checksum did not match.
+    /// A consumer checksum did not match.
     CheckFailed,
-    /// Go's `context.Canceled`.
+    /// Context was cancelled.
     Canceled,
-    /// Go's `context.DeadlineExceeded`.
+    /// Context deadline expired.
     DeadlineExceeded,
-    /// Go's `transfer.ErrRangeUnavailable`.
+    /// Range is unavailable at the peer.
     RangeUnavailable,
-    /// Go's `transfer.ErrNoSegments`.
+    /// Peer does not support `/segments`.
     NoSegments,
     /// Some pieces of a want were left out; the rest are fetched.
     SomePieces,
@@ -127,8 +118,7 @@ impl ErrorKind {
     }
 }
 
-/// An error from the daemon. Its text is the Go implementation's;
-/// [`Error::is`] stands in for `errors.Is`.
+/// An error from the daemon; [`Error::is`] tests whether it carries a given [`ErrorKind`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     msg: String,
@@ -152,17 +142,17 @@ impl Error {
         }
     }
 
-    /// Go's `server.ErrNotPullable`.
+    /// Constructs a [`ErrorKind::NotPullable`] error.
     pub fn not_pullable() -> Error {
         Error::new(ErrorKind::NotPullable, server::ERR_NOT_PULLABLE)
     }
 
-    /// Go's `server.ErrNotRelayed`.
+    /// Constructs a [`ErrorKind::NotRelayed`] error.
     pub fn not_relayed() -> Error {
         Error::new(ErrorKind::NotRelayed, server::ERR_NOT_RELAYED)
     }
 
-    /// Go's `errors.Is(err, <the sentinel of kind>)`.
+    /// Returns whether this error carries `kind`.
     pub fn is(&self, kind: ErrorKind) -> bool {
         self.kinds & kind.bit() != 0
     }
@@ -172,7 +162,7 @@ impl Error {
         self.is(ErrorKind::Canceled) || self.is(ErrorKind::DeadlineExceeded)
     }
 
-    /// Go's `fmt.Errorf("<prefix>: %w", err)`.
+    /// Prefixes the error message while preserving its kinds.
     pub fn wrap(self, prefix: impl fmt::Display) -> Error {
         Error {
             msg: format!("{prefix}: {}", self.msg),
@@ -180,8 +170,7 @@ impl Error {
         }
     }
 
-    /// Go's `errors.Join`: `None` for no errors, else one error with each
-    /// text on its own line and every kind of each.
+    /// Joins errors into one, placing each message on its own line and unioning their kinds.
     pub fn join(errs: impl IntoIterator<Item = Error>) -> Option<Error> {
         let mut out: Option<Error> = None;
         for e in errs {
@@ -382,8 +371,7 @@ impl Config {
     }
 }
 
-/// Go's `daemon.New`: builds a Daemon from cfg, applying defaults for
-/// anything left zero.
+/// Builds a [`Daemon`] from `cfg`, applying defaults for unset fields.
 pub fn new(cfg: Config) -> Arc<Daemon> {
     Daemon::new(cfg)
 }
@@ -445,7 +433,7 @@ pub struct Daemon {
     reserved: Reserved,              // room held for fetches
     pin_mu: Mutex<()>,               // orders request changes and eviction
     bs: OnceLock<i64>,               // see block_size
-    serving: Arc<Mutex<HashMap<String, i64>>>, // segments in use; see use_key
+    serving: Arc<Serving>,           // segments in use and active reclaims
 
     mu: Mutex<Shared>,
     change: watch::Sender<u64>, // bumped on every status change
@@ -455,6 +443,7 @@ pub struct Daemon {
 
     manifests: Arc<Flights<Arc<Manifest>>>, // see manifest
     relayed_calls: Arc<Flights<Option<server::RelayedHolder>>>, // see relayed_at
+    pull_srcs_calls: Arc<Flights<Arc<Sources>>>, // see pull_sources
     claims: Mutex<HashMap<String, HashMap<usize, CancellationToken>>>, // see claim_segments
     pull_srcs: Mutex<HashMap<String, CachedSources>>,
 
@@ -520,6 +509,7 @@ impl Daemon {
             state_load_mu: Mutex::new(()),
             manifests: Arc::default(),
             relayed_calls: Arc::default(),
+            pull_srcs_calls: Arc::default(),
             claims: Mutex::default(),
             pull_srcs: Mutex::default(),
             needs: Mutex::default(),
@@ -588,7 +578,42 @@ impl Daemon {
         self.roles.iter().any(|r| r == "root")
     }
 
-    /// The status /status reports (Go's `Status`).
+    /// Loads a manifest off the async worker threads.
+    pub(super) async fn load_manifest_async(
+        &self,
+        model: &str,
+        revision: &str,
+    ) -> io::Result<Manifest> {
+        let st = self.store.clone();
+        let (model, revision) = (model.to_string(), revision.to_string());
+        blocking(move || st.load_manifest(&model, &revision))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
+    }
+
+    /// Saves a manifest off the async worker threads.
+    pub(super) async fn save_manifest_async(&self, mf: Manifest) -> io::Result<Manifest> {
+        let st = self.store.clone();
+        blocking(move || {
+            st.save_manifest(&mf)?;
+            Ok(mf)
+        })
+        .await
+        .unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
+    }
+
+    /// Loads or retrieves a revision state off the async worker threads.
+    pub(super) async fn rev_state_async(
+        &self,
+        m: &Arc<Manifest>,
+    ) -> io::Result<Arc<RevisionState>> {
+        let (d, m) = (self.arc(), m.clone());
+        blocking(move || d.rev_state(&m))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e.to_string())))
+    }
+
+    /// Current status reported by `/status`.
     pub fn status(&self) -> StatusResponse {
         let g = lock(&self.mu);
         StatusResponse {
@@ -638,7 +663,7 @@ impl Daemon {
             if let Some(f) = hook {
                 f();
             }
-            let (wants, err) = self.refresh_wants();
+            let (wants, err) = self.refresh_wants().await;
             if let Some(err) = err {
                 on_err(err);
             }
@@ -704,7 +729,7 @@ impl Daemon {
     /// `max_concurrent_transfers` regardless of how many models are in
     /// flight.
     pub async fn reconcile(&self, cancel: &CancellationToken) -> Result<(), Error> {
-        let (wants, sel_err) = self.refresh_wants();
+        let (wants, sel_err) = self.refresh_wants().await;
         let ctx = Ctx::new(cancel.clone());
         let mut set = JoinSet::new();
         let me = self.arc();
@@ -733,12 +758,17 @@ impl Daemon {
         Error::join(errs.into_iter().map(|(_, e)| e).chain(sel_err)).map_or(Ok(()), Err)
     }
 
-    /// Re-reads the selection file and returns what this node wants now,
-    /// dropping models it no longer wants from /status. A selection file
-    /// that fails to parse leaves the last good selection in place; its
-    /// error is returned with the wants.
-    fn refresh_wants(&self) -> (Vec<Want>, Option<Error>) {
-        let sel_err = self.reload_selection().err();
+    /// Re-reads the selection file off the async threads and returns what this
+    /// node wants now, dropping models it no longer wants from `/status`. A
+    /// selection file that fails to parse leaves the last good selection in
+    /// place and returns its error alongside the wants.
+    async fn refresh_wants(&self) -> (Vec<Want>, Option<Error>) {
+        let d = self.arc();
+        let sel_err = match blocking(move || d.reload_selection()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(e),
+        };
         let sel = self.selection();
         let (sel, prio) = self.with_requests(&sel);
         let (mut wants, err) = want::from_selection(&self.catalog(), &sel);
@@ -761,13 +791,12 @@ impl Daemon {
             }
             Err(e) => return Err(Error::other(e.0)),
         };
-        let _pin = lock(&self.pin_mu); // see put_request
+        let _pin = lock(&self.pin_mu);
         lock(&self.mu).selection = Arc::new(sel);
         Ok(())
     }
 
-    /// Drops models the selection no longer wants, so /status doesn't keep
-    /// advertising them after the selection file changes.
+    /// Drops models the selection no longer wants from `/status`.
     fn prune_statuses(&self, wants: &[Want]) {
         let keep: HashSet<String> = wants
             .iter()
@@ -776,510 +805,18 @@ impl Daemon {
         lock(&self.mu).statuses.retain(|k, _| keep.contains(k));
     }
 
-    /// Brings w's manifest and files up to date. Files go highest request
-    /// priority first, each fetched at its own (see file_priorities). A want
-    /// received on `updates` while files are being fetched (one a new
-    /// request changed) starts the files it gives a higher priority, or
-    /// adds, at once, alongside those under way.
-    async fn reconcile_model(
-        &self,
-        ctx: &Ctx,
-        w: &Want,
-        mut updates: Option<watch::Receiver<Option<Want>>>,
-    ) -> Result<(), Error> {
-        let m = &w.model;
-        let manifest = match self.store.load_manifest(&m.name, &m.revision) {
-            Ok(mf) => Arc::new(mf),
-            Err(_) => match self.acquire_manifest(ctx, w).await {
-                Ok(mf) => mf,
-                Err(e) => {
-                    let mut ms = ModelStatus {
-                        model: m.name.clone(),
-                        revision: m.revision.clone(),
-                        state: STATE_PENDING.to_string(),
-                        error: e.to_string(),
-                        ..ModelStatus::default()
-                    };
-                    if !w.whole {
-                        ms.selection = SELECTION_PARTIAL.to_string();
-                    }
-                    self.set_status(ms);
-                    return Ok(()); // no source has it yet; retry on the next tick, not fatal.
-                }
-            },
-        };
-
-        // Some pieces left out: the rest are fetched; request_status
-        // reports the bad one.
-        let need = match resolve_each(&manifest, w) {
-            (Some(n), _) => Arc::new(n),
-            (None, err) => {
-                let err = err.unwrap_or_else(|| Error::other("resolve failed"));
-                self.set_status(ModelStatus {
-                    model: m.name.clone(),
-                    revision: m.revision.clone(),
-                    state: STATE_ERROR.to_string(),
-                    selection: SELECTION_PARTIAL.to_string(),
-                    error: err.to_string(),
-                    ..ModelStatus::default()
-                });
-                return Err(err);
-            }
-        };
-
-        let rs = self
-            .rev_state(&manifest)
-            .map_err(|e| Error::other(format!("load state: {}", os_error(&e))))?;
-        let key = want::key(&m.name, &m.revision);
-        if self.verify_on_start && !self.visited(&key) {
-            let (st, mf, rs2) = (self.store.clone(), manifest.clone(), rs.clone());
-            let (dropped, res) = blocking(move || st.reverify(&mf, &rs2)).await?;
-            res.map_err(|e| Error::other(format!("re-verify: {}", os_error(&e))))?;
-            self.mark_visited(&key);
-            if dropped > 0 {
-                logf!(
-                    "model-loader: {}@{}: re-verify dropped {} segments that no longer match the manifest",
-                    m.name,
-                    m.revision,
-                    dropped
-                );
-            }
-        }
-        // A consumer checksum given after its range was fetched is checked
-        // against the held bytes now; one that fails drops what it covers,
-        // so the need is no longer satisfied and that is fetched again.
-        {
-            let (d, mf, n, rs2) = (self.arc(), manifest.clone(), need.clone(), rs.clone());
-            if let Some(err) = blocking(move || d.apply_pending_checks(&mf, &n, &rs2)).await? {
-                logf!("model-loader: {}@{}: {}", m.name, m.revision, err);
-            }
-        }
-        if rs.complete() || need.satisfied(&manifest, &rs) {
-            self.set_status(progress(w, &manifest, &need, &rs, STATE_READY));
-            return Ok(());
-        }
-
-        self.set_status(progress(w, &manifest, &need, &rs, STATE_DOWNLOADING));
-
-        let mut needs: Vec<SpaceNeed> = Vec::new();
-        for (fi, fm) in manifest.files.iter().enumerate() {
-            if let Some(fneed) = need.files.get(&fm.path) {
-                needs.extend(segment_needs(
-                    &manifest,
-                    &rs,
-                    fi,
-                    &fneed.segments,
-                    self.block_size(),
-                ));
-            }
-        }
-        let room = match self.make_room(ctx, needs).await {
-            Ok(r) => r,
-            Err(e) => {
-                let mut ms = progress(w, &manifest, &need, &rs, STATE_ERROR);
-                ms.error = e.to_string();
-                self.set_status(ms);
-                return Err(e);
-            }
-        };
-
-        // A root holding a manifest it published for pull-through fetches
-        // what it needs itself the same way it does for a peer: from the
-        // origin, one fetch per segment however many ask.
-        let pull = self.is_wan_eligible() && lazy(&manifest);
-        let pass = Arc::new(Pass {
-            d: self.arc(),
-            ctx: ctx.clone(),
-            w: w.clone(),
-            manifest: manifest.clone(),
-            need: need.clone(),
-            rs: rs.clone(),
-            pull,
-            // A root fetches several files from the origin at once, so a
-            // model of many files is not fetched one file at a time; their
-            // segment fetches share its pull slots all the same.
-            files: if pull { self.pull_workers } else { 1 },
-            st: Mutex::new(PassState {
-                errs: Vec::new(),
-                last_progress: Instant::now(),
-                started: HashSet::new(),
-                queued: HashMap::new(),
-                stale: false,
-                srcs: None,
-            }),
-            twins: tokio::sync::OnceCell::new(),
-        });
-        if !pull {
-            let s = pass.discover().await;
-            lock(&pass.st).srcs = Some(s);
-        }
-
-        let prio = self.file_priorities(m, &manifest);
-        let js = pass.jobs_for(&need, &prio);
-        let mut runs: JoinSet<()> = JoinSet::new();
-        runs.spawn(pass.clone().fetch(js));
-        loop {
-            tokio::select! {
-                r = runs.join_next() => match r {
-                    None => break,
-                    Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                    Some(_) => {}
-                },
-                nw = next_update(&mut updates) => {
-                    // A request made since the pass began does not wait for
-                    // every file queued before it: its transfers take the
-                    // next free slot, ahead of lower-priority ones (#59).
-                    let n = match resolve_each(&manifest, &nw) {
-                        (Some(n), _) => n,
-                        (None, _) => continue,
-                    };
-                    let prio = self.file_priorities(m, &manifest);
-                    let js = pass.jobs_for(&n, &prio);
-                    if js.is_empty() {
-                        continue;
-                    }
-                    let pass = pass.clone();
-                    runs.spawn(async move {
-                        let mut needs = Vec::new();
-                        for j in &js {
-                            needs.extend(segment_needs(
-                                &pass.manifest,
-                                &pass.rs,
-                                j.fi,
-                                &j.fneed.segments,
-                                pass.d.block_size(),
-                            ));
-                        }
-                        let room = match pass.d.make_room(&pass.ctx, needs).await {
-                            Ok(r) => r,
-                            Err(e) => {
-                                lock(&pass.st).errs.push(e);
-                                return;
-                            }
-                        };
-                        pass.clone().fetch(js).await;
-                        drop(room);
-                    });
-                }
-            }
-        }
-        drop(room);
-        let errs = std::mem::take(&mut lock(&pass.st).errs);
-        if let Some(err) = Error::join(errs) {
-            let mut ms = progress(w, &manifest, &need, &rs, STATE_ERROR);
-            ms.error = err.to_string();
-            self.set_status(ms);
-            return Err(err);
-        }
-
-        self.set_status(progress(w, &manifest, &need, &rs, STATE_DOWNLOADING));
-        Ok(())
-    }
-
-    /// Whether this process has re-verified key already.
-    fn visited(&self, key: &str) -> bool {
+    /// Whether this process has re-verified `key` already.
+    pub(super) fn visited(&self, key: &str) -> bool {
         lock(&self.mu).verified.contains(key)
     }
 
-    fn mark_visited(&self, key: &str) {
+    pub(super) fn mark_visited(&self, key: &str) {
         lock(&self.mu).verified.insert(key.to_string());
     }
-
-    /// Checks every consumer checksum in need that covers only held
-    /// segments and has not matched before, and saves rs. Blocking.
-    fn apply_pending_checks(&self, m: &Manifest, need: &Need, rs: &RevisionState) -> Option<Error> {
-        let mut errs = Vec::new();
-        let mut changed = false;
-        for fm in &m.files {
-            let Some(fneed) = need.files.get(&fm.path) else {
-                continue;
-            };
-            let pending = transfer::pending_checks(fm, rs, &fneed.checks);
-            if pending.is_empty() {
-                continue;
-            }
-            changed = true;
-            let path = self.store.file_path(&m.model, &m.revision, &fm.path);
-            let f = match File::open(&path) {
-                Ok(f) => f,
-                Err(e) => {
-                    // The file is gone: nothing the checks cover is held.
-                    for c in &pending {
-                        let (first, last) = c.segments(fm);
-                        for i in first..=last {
-                            rs.drop_segment(fm, i);
-                        }
-                    }
-                    errs.push(Error::other(path_error("open", &path, &e)));
-                    continue;
-                }
-            };
-            if let Err(e) = transfer::apply_checks(&f, fm, rs, &fneed.checks) {
-                errs.push(Error::from(e).wrap(&fm.path));
-            }
-        }
-        if changed && let Err(e) = self.store.save_state(rs) {
-            errs.push(io_err(&e));
-        }
-        Error::join(errs)
-    }
 }
 
-/// Keys the disk pass in run's busy map; no model key has a NUL in it.
+/// Keys the disk pass in `run`'s busy map; no model key contains NUL.
 const DISK_PASS_KEY: &str = "\x00disk";
-
-/// The next want on `updates`; never, without a channel or once its
-/// sender is gone.
-async fn next_update(updates: &mut Option<watch::Receiver<Option<Want>>>) -> Want {
-    if let Some(rx) = updates {
-        while rx.changed().await.is_ok() {
-            if let Some(w) = rx.borrow_and_update().clone() {
-                return w;
-            }
-        }
-    }
-    std::future::pending().await
-}
-
-/// Builds the status of w from its need and rs: ready once the whole
-/// revision is held, partial once every needed piece of a partial want is
-/// held, and downloading (or the given state) until then.
-fn progress(w: &Want, m: &Manifest, need: &Need, rs: &RevisionState, state: &str) -> ModelStatus {
-    let mut ms = ModelStatus {
-        model: w.model.name.clone(),
-        revision: w.model.revision.clone(),
-        state: state.to_string(),
-        bytes_total: need.bytes(m),
-        bytes_done: need.bytes_done(m, rs),
-        ..ModelStatus::default()
-    };
-    if !w.whole {
-        ms.selection = SELECTION_PARTIAL.to_string();
-    }
-    if rs.complete() {
-        ms.state = STATE_READY.to_string();
-    } else if state != STATE_ERROR && need.satisfied(m, rs) {
-        ms.state = STATE_PARTIAL.to_string();
-    }
-    ms
-}
-
-/// What the tasks of one reconcile pass share.
-struct PassState {
-    errs: Vec<Error>,
-    last_progress: Instant,
-    started: HashSet<String>,     // files this pass has begun
-    queued: HashMap<String, i64>, // the priority each file was queued at
-    stale: bool,                  // a file failed since srcs was found
-    srcs: Option<Arc<Sources>>,
-}
-
-/// One reconcile pass over a model.
-struct Pass {
-    d: Arc<Daemon>,
-    ctx: Ctx,
-    w: Want,
-    manifest: Arc<Manifest>,
-    need: Arc<Need>,
-    rs: Arc<RevisionState>,
-    pull: bool,
-    files: usize,
-    st: Mutex<PassState>,
-    twins: tokio::sync::OnceCell<dedup::Twins>, // see dedup; read when first needed
-}
-
-impl Pass {
-    /// The model's sources as discovery finds them now.
-    async fn discover(&self) -> Arc<Sources> {
-        let m = &self.w.model;
-        // A discovery hiccup shouldn't block falling back to WAN.
-        let peers = self
-            .d
-            .discoverer()
-            .peers(&self.ctx.cancel)
-            .await
-            .unwrap_or_default();
-        Arc::new(
-            self.d
-                .build_sources(&self.ctx, m, &self.manifest, peers)
-                .await,
-        )
-    }
-
-    /// The files n needs that are neither held nor begun, and not yet
-    /// queued at their priority in prio or higher, highest first, marked
-    /// queued.
-    fn jobs_for(&self, n: &Need, prio: &HashMap<String, i64>) -> Vec<FileJob> {
-        let mut st = lock(&self.st);
-        let mut js = Vec::new();
-        for (fi, fm) in self.manifest.files.iter().enumerate() {
-            let Some(fneed) = n.files.get(&fm.path) else {
-                continue;
-            };
-            if st.started.contains(&fm.path) || self.rs.view(fm, |fs| fs.complete) {
-                continue;
-            }
-            let p = prio.get(&fm.path).copied().unwrap_or(0);
-            if let Some(&q) = st.queued.get(&fm.path)
-                && p <= q
-            {
-                continue;
-            }
-            st.queued.insert(fm.path.clone(), p);
-            js.push(FileJob {
-                fi,
-                fneed: fneed.clone(),
-                prio: p,
-            });
-        }
-        js.sort_by_key(|j| std::cmp::Reverse(j.prio));
-        js
-    }
-
-    /// Fetches the files of js in turn, `files` at a time, skipping those
-    /// another call began. Each one's transfers ask for slots at its
-    /// priority, here and, through the priority header, at a root pulling
-    /// through.
-    async fn fetch(self: Arc<Self>, js: Vec<FileJob>) {
-        let slots = Arc::new(Semaphore::new(self.files));
-        let workers = chunk_workers(self.d.pull_workers, js.len());
-        let mut set = JoinSet::new();
-        for j in js {
-            let Ok(permit) = slots.clone().acquire_owned().await else {
-                break;
-            };
-            let (begun, rediscover, mut s) = {
-                let mut st = lock(&self.st);
-                let begun = !st.started.insert(self.manifest.files[j.fi].path.clone());
-                let rediscover = !begun && st.stale && !self.pull;
-                st.stale = st.stale && !rediscover;
-                (begun, rediscover, st.srcs.clone())
-            };
-            if begun {
-                continue;
-            }
-            if rediscover {
-                // A source may be gone, a root rescheduled to a new address
-                // say: fetch the files left from those there now (#58).
-                let fresh = self.discover().await;
-                lock(&self.st).srcs = Some(fresh.clone());
-                s = Some(fresh);
-            }
-            let pass = self.clone();
-            set.spawn(async move {
-                let _permit = permit;
-                pass.fetch_one(j, s, workers).await;
-            });
-        }
-        join_all_tasks(&mut set).await;
-    }
-
-    async fn fetch_one(&self, j: FileJob, s: Option<Arc<Sources>>, workers: usize) {
-        let d = &self.d;
-        let m = &self.w.model;
-        let fm = &self.manifest.files[j.fi];
-        let ctx = self.ctx.clone().with_priority(j.prio);
-        let mut err: Option<Error> = None;
-        let mut reused = false;
-        let done = d.writing(&m.name, &m.revision, fm);
-        if d.dedup && j.fneed.whole {
-            // The scan reads every manifest: off the async threads.
-            let twins = self
-                .twins
-                .get_or_try_init(|| {
-                    let d = d.clone();
-                    blocking(move || d.twins())
-                })
-                .await
-                .cloned();
-            let reuse = match twins {
-                Ok(twins) => {
-                    d.reuse_held(&ctx, m, &self.manifest, j.fi, &self.rs, twins)
-                        .await
-                }
-                Err(e) => Err(e),
-            };
-            match reuse {
-                Ok(r) => reused = r,
-                Err(e) => err = Some(e),
-            }
-        }
-        if !reused && err.is_none() {
-            if self.pull {
-                err = d
-                    .pull_file(
-                        &ctx,
-                        m,
-                        &self.manifest,
-                        j.fi,
-                        &j.fneed.segments,
-                        &j.fneed.checks,
-                        workers,
-                    )
-                    .await
-                    .err();
-            } else {
-                let s = s.unwrap_or_default();
-                let opts = transfer::Options {
-                    need: Some(j.fneed.segments.clone()),
-                    order: Some(s.order(fm)),
-                    limit: Some(d.limit.clone()),
-                    priority: j.prio,
-                    checks: j.fneed.checks.clone(),
-                    ..transfer::Options::default()
-                };
-                err = transfer::fetch_file(
-                    &ctx,
-                    &d.store,
-                    &m.name,
-                    &m.revision,
-                    fm,
-                    &self.rs,
-                    &s.fetchers,
-                    &opts,
-                )
-                .await
-                .err()
-                .map(Error::from);
-            }
-        }
-        drop(done);
-        let mut st = lock(&self.st);
-        if let Some(err) = err {
-            // Go on with the other files: one bad piece (a consumer checksum
-            // that does not match, say) must not hold back every other
-            // request for the model. Say so now, not once every file of a
-            // release was tried.
-            let err = err.wrap(format!("fetch {}", fm.path));
-            logf!("model-loader: {}@{}: {}", m.name, m.revision, err);
-            st.errs.push(err.clone());
-            st.stale = true;
-            let mut ms = progress(
-                &self.w,
-                &self.manifest,
-                &self.need,
-                &self.rs,
-                STATE_DOWNLOADING,
-            );
-            ms.error = err.to_string();
-            d.set_status(ms);
-            st.last_progress = Instant::now();
-            return;
-        }
-        // Progress is worked out over every needed segment: at most once a
-        // second, not after each of hundreds of files.
-        if st.last_progress.elapsed() >= Duration::from_secs(1) {
-            d.set_status(progress(
-                &self.w,
-                &self.manifest,
-                &self.need,
-                &self.rs,
-                STATE_DOWNLOADING,
-            ));
-            st.last_progress = Instant::now();
-        }
-    }
-}
 
 impl server::StatusProvider for Daemon {
     fn status(&self) -> StatusResponse {

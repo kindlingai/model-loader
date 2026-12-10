@@ -541,7 +541,9 @@ impl Store {
                     dropped += 1;
                 }
             }
-            let whole_bad = match &f {
+            // complete first: only a complete file is hashed whole, as in
+            // Go (review S2).
+            let whole_bad = || match &f {
                 None => true,
                 Some(f) => {
                     (fm.num_segments() == 0
@@ -551,7 +553,7 @@ impl Store {
                         && !whole_file_ok(f, fm)
                 }
             };
-            if fs.complete && whole_bad {
+            if fs.complete && whole_bad() {
                 if sums.is_some() && f.is_some() {
                     for i in 0..fm.num_segments() {
                         rs.drop_segment(fm, i);

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1](https://github.com/kindlingai/model-loader/compare/v0.2.0...v0.2.1) (2026-12-10)
+
+
+### Features
+
+* **server:** Hugging Face-compatible resolve route ([#71](https://github.com/kindlingai/model-loader/issues/71)) ([a3492e7](https://github.com/kindlingai/model-loader/commit/a3492e7ff07f4a59b0d73dbd76c61db2f6d125e6))
+* **source:** add Hugging Face passthrough fetch ([#70](https://github.com/kindlingai/model-loader/issues/70)) ([0563e19](https://github.com/kindlingai/model-loader/commit/0563e197269fbd7e3bf39bd9cbb286dc557e250c))
+
 ## [0.2.0](https://github.com/kindlingai/model-loader/compare/v0.1.13...v0.2.0) (2026-12-10)
 
 

@@ -24,6 +24,8 @@ mod daemon_test;
 #[cfg(test)]
 mod dedup_test;
 #[cfg(test)]
+mod disk_test;
+#[cfg(test)]
 mod fleet_test;
 #[cfg(test)]
 mod partial_test;
@@ -545,7 +547,6 @@ impl Daemon {
 
     /// Replaces the discoverer (tests do; Go assigns `cfg.Discoverer`).
     #[cfg(test)]
-    #[allow(dead_code)] // TODO(tests)
     fn set_discoverer(&self, d: Arc<dyn Discoverer>) {
         *self
             .discoverer

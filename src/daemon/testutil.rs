@@ -737,3 +737,118 @@ pub(super) async fn eventually(within: Duration, mut cond: impl FnMut() -> bool)
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
+
+/// What a consumer reads of a manifest, by the store contract in
+/// docs/design.md, with no model-loader code and no network: only the
+/// files under the store (Go's `consumerManifest`).
+#[derive(serde::Deserialize, Default, Debug)]
+pub(super) struct ConsumerManifest {
+    #[serde(default)]
+    pub(super) commit: String,
+    #[serde(default)]
+    pub(super) files: Vec<ConsumerManifestFile>,
+}
+
+#[derive(serde::Deserialize, Default, Debug)]
+pub(super) struct ConsumerManifestFile {
+    #[serde(default)]
+    pub(super) path: String,
+    #[serde(default)]
+    pub(super) size: i64,
+    #[serde(default)]
+    pub(super) segment_size: i64,
+}
+
+/// What a consumer reads of a file's state (Go's `consumerFile`).
+#[derive(serde::Deserialize, Default, Debug, Clone)]
+pub(super) struct ConsumerFile {
+    #[serde(default)]
+    pub(super) path: String,
+    #[serde(default)]
+    pub(super) complete: bool,
+    #[serde(default)]
+    pub(super) held: Option<Vec<[i64; 2]>>,
+    #[serde(default)]
+    pub(super) whole_failed: bool,
+}
+
+impl ConsumerFile {
+    /// Whether segment i is held.
+    fn has(&self, i: i64) -> bool {
+        self.held.iter().flatten().any(|r| i >= r[0] && i < r[1])
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ConsumerState {
+    #[serde(default)]
+    files: Vec<ConsumerFile>,
+}
+
+/// Go's `consumerRead`.
+pub(super) fn consumer_read(
+    store_dir: &std::path::Path,
+    model: &str,
+    revision: &str,
+) -> (ConsumerManifest, BTreeMap<String, ConsumerFile>) {
+    let read = |p: std::path::PathBuf| {
+        std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    };
+    let mf: ConsumerManifest = serde_json::from_slice(&read(
+        store_dir
+            .join("manifests")
+            .join(model)
+            .join(format!("{revision}.json")),
+    ))
+    .expect("manifest JSON");
+    let st: ConsumerState = serde_json::from_slice(&read(
+        store_dir
+            .join("state")
+            .join(model)
+            .join(format!("{revision}.json")),
+    ))
+    .expect("state JSON");
+    let files = st.files.into_iter().map(|f| (f.path.clone(), f)).collect();
+    (mf, files)
+}
+
+/// Go's `consumerComplete`: every file of the manifest is complete.
+pub(super) fn consumer_complete(
+    mf: &ConsumerManifest,
+    files: &BTreeMap<String, ConsumerFile>,
+) -> bool {
+    mf.files.iter().all(|f| {
+        files
+            .get(&f.path)
+            .is_some_and(|fs| fs.complete && !fs.whole_failed)
+    }) && !mf.files.is_empty()
+}
+
+/// Go's `consumerVerified`: [off, off+n) of path is verified on disk.
+pub(super) fn consumer_verified(
+    mf: &ConsumerManifest,
+    files: &BTreeMap<String, ConsumerFile>,
+    path: &str,
+    off: i64,
+    n: i64,
+) -> bool {
+    for f in &mf.files {
+        if f.path != path {
+            continue;
+        }
+        let fs = files.get(path).cloned().unwrap_or_default();
+        if fs.whole_failed || off < 0 || n <= 0 || off + n > f.size {
+            return false;
+        }
+        if fs.complete {
+            return true;
+        }
+        let segs = (f.size + f.segment_size - 1) / f.segment_size;
+        let held = fs.held.clone().unwrap_or_default();
+        if held.len() == 1 && held[0][0] == 0 && held[0][1] >= segs {
+            return false; // every segment held: waiting on its whole-file check.
+        }
+        return (off / f.segment_size..=(off + n - 1) / f.segment_size).all(|i| fs.has(i));
+    }
+    false
+}

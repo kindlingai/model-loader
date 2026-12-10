@@ -20,11 +20,15 @@ mod requests;
 #[cfg(test)]
 mod daemon_test;
 #[cfg(test)]
+mod partial_test;
+#[cfg(test)]
 mod pull_test;
 #[cfg(test)]
 mod pull_workers_test;
 #[cfg(test)]
 mod rate_test;
+#[cfg(test)]
+mod small_test;
 #[cfg(test)]
 mod testutil;
 

@@ -13,7 +13,7 @@ takes this directory; nothing here runs on its own.
 2. Copy `model-loader.service` to
    `overlay/etc/systemd/system/model-loader.service` and enable it (a
    `multi-user.target.wants` symlink, as for the other overlay units).
-3. Ship a catalog at `/etc/model-loader/catalog.yaml`, the path the unit
+3. Ship a catalog at `/etc/model-loader/catalog.toml`, the path the unit
    uses unless `MODEL_LOADER_CATALOG` says otherwise. Every box and the NAS
    list the same models.
 
@@ -36,7 +36,7 @@ through mentatd (kindlingai/mentat#4); a box whose mentatd predates
 records is taken to be on 7762.
 
 Boxes copy from each other over ConnectX. The unit sets
-`-mentat-prefer-tags=connectx`, so model-loader tries first a box's
+`--mentat-prefer-tags=connectx`, so model-loader tries first a box's
 addresses that mentatd tags `connectx` and has probed direct: the ARP
 neighbour is that address, not a box forwarding for it. When a box's
 mentatd lacks tags or probes, or the probe is not direct, model-loader

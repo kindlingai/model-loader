@@ -24,44 +24,48 @@
 
 ## Roles
 
-A node's role is a run-time flag, not a different binary: `--mode=root`,
-`--mode=peer`, or `--mode=both`. "Both" means: behave as a peer (serve what
-you have, pull what you don't from the LAN first) and additionally be
-eligible to WAN-fetch catalog entries nobody on the LAN has yet. This is what
-lets a single box be a complete, self-contained deployment.
+A node's role is a run-time flag on `model-loader serve`, not a different
+binary: `--mode=root`, `--mode=peer`, or `--mode=both`. "Both" means: behave
+as a peer (serve what you have, pull what you don't from the LAN first) and
+additionally be eligible to WAN-fetch catalog entries nobody on the LAN has
+yet. This is what lets a single box be a complete, self-contained deployment.
 
 ## Catalog
 
-`catalog.yaml` is the fleet-wide desired-state file: every model the fleet
+`catalog.toml` is the fleet-wide desired-state file: every model the fleet
 might want, pinned to a source and revision. It is supplied to each node by
 whatever deploys it (a k8s ConfigMap, a bind-mounted file in compose, a file
-dropped by kindling-spark-os's site layer) — model-loader does not sync the
+dropped by kindling-spark-os's site layer). model-loader does not sync the
 catalog itself, only the model data the catalog describes.
 
-Each node additionally has a small local selection of which catalog entries
-it actually wants to materialize (`wanted: ["*"]` or an explicit list), so a
-node with a smaller disk doesn't have to hold the whole fleet's catalog.
-The selection file is re-read on every reconcile, and a missing one selects
-nothing: a node no one has picked models for yet still serves `/status`.
+Each node additionally has a small local selection file (`selection.toml`) of
+which catalog entries it actually wants to materialize (`wanted = ["*"]` or an
+explicit list), so a node with a smaller disk does not have to hold the whole
+fleet's catalog. The selection file is re-read on every reconcile, and a missing
+one selects nothing: a node no one has picked models for yet still serves
+`/status`.
 
 ### Partial selection
 
-A node can also hold only part of a revision. `partial` entries in the
-selection name a model, an optional revision (empty means every catalog
+A node can also hold only part of a revision. `[[partial]]` entries in
+`selection.toml` name a model, an optional revision (empty means every catalog
 revision of that name), and the pieces to hold:
 
-```yaml
-wanted: ["small-model"]
-partial:
-  - model: glm-5.3
-    revision: abc1234
-    include: ["*.json", "dense/**"]   # whole files, by glob
-    exclude: ["dense/vision-*"]
-    ranges:                           # byte ranges of single files
-      - path: experts/exlr8-layer-003.k4.safetensors
-        ranges:
-          - {offset: 0, length: 4096}
-          - {offset: 1048576, length: 65536}
+```toml
+wanted = ["small-model"]
+
+[[partial]]
+model = "glm-5.3"
+revision = "abc1234"
+include = ["*.json", "dense/**"] # whole files, by glob
+exclude = ["dense/vision-*"]
+
+[[partial.ranges]] # byte ranges of single files
+path = "experts/exlr8-layer-003.k4.safetensors"
+ranges = [
+  { offset = 0, length = 4096 },
+  { offset = 1048576, length = 65536 },
+]
 ```
 
 - Globs match manifest paths. `*` matches inside one path segment and `**`
@@ -85,7 +89,7 @@ partial:
   there. Only what it could not reach, a run that landed with no room or
   was held before a restart and everything after it, is read back from
   the store, so a store across the network is not read a second time.
-- `-verify-on-start` re-hashes every held segment of each model once when
+- `--verify-on-start` re-hashes every held segment of each model once when
   the process starts, and fetches again any segment that no longer matches.
 
 ### Small segments
@@ -96,13 +100,18 @@ every 64 MiB of a width file holds halves of every rank, and a rank's
 halves would hold every width file in full. A catalog entry can give
 some files smaller segments:
 
-```yaml
-models:
-  - name: glm-5.3-exlr8
-    source: {type: huggingface, repo: kindlingai/glm-5.3-exlr8-k2-k3-k4}
-    revision: main
-    segment_sizes:
-      - {path: "experts/*.k?.safetensors", size: 65536}
+```toml
+[[models]]
+name = "glm-5.3-exlr8"
+revision = "main"
+
+[models.source]
+type = "huggingface"
+repo = "kindlingai/glm-5.3-exlr8-k2-k3-k4"
+
+[[models.segment_sizes]]
+path = "experts/*.k?.safetensors"
+size = 65536
 ```
 
 - The first rule whose glob (as in `partial`) matches a file's path sets
@@ -182,7 +191,7 @@ A root fetches what its own selection wants the same way, a model it wants
 whole included (kindlingai/model-loader#44). So peers get the manifest when
 the download starts, not when it ends, and each segment as soon as the root
 holds it. The root fetches several files of a model at once, all within its
-`-pull-workers` slots: a model of at least that many files is fetched one
+`--pull-workers` slots: a model of at least that many files is fetched one
 chunk of each file at a time, so each file's segments arrive in order and
 its whole-file hash is taken as they stream in; a model of fewer files
 shares the slots out among them, several chunks of each. The origin must serve
@@ -191,22 +200,22 @@ fetch.
 
 - Two requests for the same segment at once cause one fetch from the
   origin. The fetch finishes even if the request that started it goes away.
-- At most `-pull-workers` segments (default 4) are fetched from origins at
+- At most `--pull-workers` segments (default 4) are fetched from origins at
   once, for peers and for the root's own selection together. The source HTTP client keeps connections alive, so range GETs reuse
   them instead of each opening a connection (kindlingai/gr8#147).
 - Origin fetches speak HTTP/1.1, so each range in flight has a TCP
-  connection of its own: at most `-pull-workers` to a host. Over HTTP/2
+  connection of its own: at most `--pull-workers` to a host. Over HTTP/2
   every range to a host (the Hugging Face CDN) shares one connection.
-  `-origin-http2` turns HTTP/2 back on (kindlingai/model-loader#49).
+  `--origin-http2` turns HTTP/2 back on (kindlingai/model-loader#49).
 - Segments that land ahead of their file's in-order hash wait in memory, at
-  most 256 MiB in all however many `-pull-workers` there are. One that
+  most 256 MiB in all however many `--pull-workers` there are. One that
   finds no room is not hashed as it streams, and the whole-file check
   reads it back from the store.
 - A segment fetch holds its slot only while it reads from the origin and
   writes to the store. Each segment is hashed as it streams in, through a
   write-only descriptor (on NFS, one open for reading makes the client
   read pages back). The sync, page-cache drop and state save run after the
-  slot is free, at most `-pull-workers` at once, so a store slower than
+  slot is free, at most `--pull-workers` at once, so a store slower than
   the origin still holds the origin back. A pull's state is saved at most
   once a second while it runs. Once a minute a root logs how many
   transfers it made, the rate, and how long each stage (slot wait, origin
@@ -251,7 +260,7 @@ the held bytes on the next pass, once; one that fails drops what it covers.
 A node can copy a segment only from a node it reaches. When the box that
 holds a model (S, a store with room for several releases) reaches the
 serving boxes only over the slow LAN, but another box (R) links it to
-their fast fabric, R can relay: `-relay=s.lan:7762` names the nodes R
+their fast fabric, R can relay: `--relay=s.lan:7762` names the nodes R
 relays for (kindlingai/model-loader#48).
 
 - A blob request for a range R does not hold goes to each node it relays
@@ -265,15 +274,15 @@ relays for (kindlingai/model-loader#48).
 - R's `/segments` lists, apart from what it holds, what each node it relays
   for holds (`relayed`, with that node's ID). R asks each at most once per
   5 s.
-- A relayed transfer holds one of R's `-max-concurrent-transfers` slots,
+- A relayed transfer holds one of R's `--max-concurrent-transfers` slots,
   at the asker's priority, as well as the asker's own slot.
 - A request with `X-Relayed` is answered only from what the node holds,
   and its `/segments` has no `relayed`: relays do not chain or loop.
 
 Source selection ranks a relay of a segment after the holders the asker
-reaches at a preferred address (`-mentat-prefer-tags`) and before the
+reaches at a preferred address (`--mentat-prefer-tags`) and before the
 other holders: those mentat discovery reaches at an address with no
-preferred tag, and those the relay names as relayed (a box in `-peers`,
+preferred tag, and those the relay names as relayed (a box in `--peers`,
 say, whose link discovery does not know). A relay that fails drops out
 for the rest of the file, as a failed peer does.
 
@@ -303,7 +312,7 @@ node: every reconcile adds the pieces of every request to the selection's.
 
 ## Store
 
-The materialized file tree is the canonical store — there is no separate
+The materialized file tree is the canonical store; there is no separate
 permanent chunk-blob layer sitting alongside it. For each `(model, revision)`
 a manifest records every file's size, whole-file sha256, and (optionally)
 per-64MiB-segment sha256 so a partially downloaded file can be verified and
@@ -407,7 +416,7 @@ Two catalog entries often publish the same weights: a re-release that adds
 an adapter, a steering vector or a config to a base model. Hugging Face's
 cache shares blobs only within one repo, and by default model-loader keeps
 each revision as its own tree, so it downloads and stores such a file once
-per revision. `-dedup=copy` makes a node copy it instead, from the store.
+per revision. `--dedup=copy` makes a node copy it instead, from the store.
 
 Before a root downloads a file from the origin, and before a plain peer
 fetches a file it wants whole over the LAN, the node looks through its
@@ -434,7 +443,7 @@ with the twin's at the same segment size.
   again. The segment hashes a file needs are
   carried over from the twin's manifest, state or side file where it has
   them at the same segment size; otherwise the copy is hashed once.
-  `-verify-on-start` checks a copy as it checks any other file.
+  `--verify-on-start` checks a copy as it checks any other file.
 - A root does not copy for a model whose manifest it holds already, nor a
   peer for a file it wants only part of, nor either for a file it holds
   part of already: those fetch as before.
@@ -443,21 +452,21 @@ with the twin's at the same segment size.
 - The disk budget counts each file's blocks, so a cloned file is charged
   in full to both revisions, though the filesystem holds its blocks once.
 
-The default, `-dedup=off`, fetches every file.
+The default, `--dedup=off`, fetches every file.
 
 ### Bandwidth caps
 
 Two optional, node-wide caps, in bytes per second, each off by default
 (empty or `0`):
 
-- `-origin-rate` caps what the node reads from origins (Hugging Face, an
+- `--origin-rate` caps what the node reads from origins (Hugging Face, an
   HTTP source): a root's pull-through and its own selection, together.
-- `-peer-rate` caps what the node reads from other nodes when it copies
+- `--peer-rate` caps what the node reads from other nodes when it copies
   from them, a root's reads from LAN holders included. It does not cap what
-  a node serves, or what a relaying node passes on (`-relay`).
+  a node serves, or what a relaying node passes on (`--relay`).
 
 The value is a byte count with an optional `K`, `M` or `G` suffix, powers
-of 1024: `-origin-rate=50M` is 50 MiB/s. A cap is shared by every transfer
+of 1024: `--origin-rate=50M` is 50 MiB/s. A cap is shared by every transfer
 on the node, not given to each: it is a token bucket that holds at most one
 copy buffer (1 MiB) of unused allowance, so an idle node can start with a
 1 MiB burst and no more. A transfer reads, then waits until what it read is
@@ -470,12 +479,12 @@ A transfer waiting for the pace ends when its context does: a peer's
 pull-through, once started, runs on after that peer goes away, as before.
 
 - Wait counts as read time in the once-a-minute pull-through log line, and
-  the line says `origin cap N MiB/s` while `-origin-rate` is set. At start
+  the line says `origin cap N MiB/s` while `--origin-rate` is set. At start
   the node logs both caps.
-- A segment fetch has `pullTimeout` (10 minutes) from when it has a slot. A
-  cap so low that a 64 MiB segment cannot arrive in that time, shared by
-  every transfer in flight (`-pull-workers` of them), fails them: keep
-  `-origin-rate` above about `-pull-workers` x 64 MiB / 600 s, 1.7 MiB/s
+- A segment fetch has a 10-minute pull timeout from when it acquires a slot.
+  A cap so low that a 64 MiB segment cannot arrive in that time, shared by
+  every transfer in flight (`--pull-workers` of them), fails them: keep
+  `--origin-rate` above about `--pull-workers` x 64 MiB / 600 s, 1.7 MiB/s
   for 16 workers.
 - The caps are on bytes as the node reads them; a transfer may have one
   read (up to 1 MiB) in hand ahead of the pace.
@@ -484,7 +493,7 @@ pull-through, once started, runs on after that peer goes away, as before.
 
 GLM-5.3 and GLM-5.3-Flash together are close to the SSD size of a box.
 Spread over the boxes, with each deleting what it does not need, both fit.
-`-disk-budget` (bytes such as `3T`, or a share of the store's filesystem
+`--disk-budget` (bytes such as `3T`, or a share of the store's filesystem
 such as `85%`) sets the most the store may hold. Without one nothing is
 evicted or removed.
 
@@ -549,12 +558,12 @@ a budget nothing is evicted or removed.
 Every node, root or peer, runs the same small HTTP server (see
 [protocol.md](protocol.md)):
 
-- `GET /status` — this node's per-model state and progress. Replaces a
+- `GET /status`: this node's per-model state and progress. Replaces a
   shared-filesystem status file (home-ops's `catalog-status.json`) with
   something that works without NFS, so compose and systemd deployments get
   the same "wait until ready" contract k8s consumers already use.
-- `GET /manifest/{model}/{revision}` — the manifest, once this node has it.
-- `GET /blob/{model}/{revision}/{path}` — Range-aware file serving, limited
+- `GET /manifest/{model}/{revision}`: the manifest, once this node has it.
+- `GET /blob/{model}/{revision}/{path}`: Range-aware file serving, limited
   to byte ranges the node has already verified.
 
 ## Source selection
@@ -577,7 +586,7 @@ one with no preferred tag or that the relay relays for.
 
 Within the first two groups each segment starts at a different node, so the
 segments of one file come from several nodes at once. Every segment
-transfer holds one of the node's `-max-concurrent-transfers` slots, so the
+transfer holds one of the node's `--max-concurrent-transfers` slots, so the
 limit applies to segments across all files and models. A source that fails
 outright (a peer that went away mid-copy, a bad hash) is dropped for the
 rest of the file and the segment moves on to its next source; a source that
@@ -593,19 +602,19 @@ on a new node without the root.
 Pluggable per deployment target, because each one already has a natural
 answer:
 
-- **static** — a fixed list of peer addresses (env var or config). Works
+- **static**: a fixed list of peer addresses (env var or config). Works
   everywhere, zero dependencies. Default for docker compose.
-- **k8s** — a headless Service's DNS answers list every pod. Default for
+- **k8s**: a headless Service's DNS answers list every pod. Default for
   Kubernetes.
-- **mentat** — on kindling-spark-os, read the local `mentatd`'s peer table
-  (`GET /status` on its HTTP side port, `-mentat-url`, default
+- **mentat**: on kindling-spark-os, read the local `mentatd`'s peer table
+  (`GET /status` on its HTTP side port, `--mentat-url`, default
   `http://127.0.0.1:6380`) instead of reinventing discovery; that daemon
   already solves LAN peer discovery there. Every box mentatd holds alive is
   a peer, at its port on the first of its addresses that takes a
   connection there: its `link_ip` (the address mentatd's working link to
   it uses), its `node_ip`, then its `addrs`. The choice is kept for 30 s,
   or until that list changes. `link_ip` is the LAN address. To copy over
-  ConnectX, `-mentat-prefer-tags` (such as `connectx`, the spark-os
+  ConnectX, `--mentat-prefer-tags` (such as `connectx`, the spark-os
   default, and what `deploy/k8s/components/mentat` passes) puts first each
   of the box's `addrs` that meets two tests. The box's `addr_tags` gives
   the address one of those tags. A probe from this box holds `"ok": true`
@@ -625,10 +634,10 @@ answer:
   an unchanged record costs mentatd nothing. Other boxes read it on that
   box's row of their own mentatd's `/status`, and gr8 can too. A box with
   no record, such as one whose mentatd predates records, is taken to be at
-  `-mentat-port`. A record mentatd has no room for (`413`) goes again with
+  `--mentat-port`. A record mentatd has no room for (`413`) goes again with
   half its holdings, marked `truncated`, until it fits. The record is
   deleted on shutdown. `/segments` still says which segments a box holds;
-  the holdings are a summary. `-peers` adds boxes that run
+  the holdings are a summary. `--peers` adds boxes that run
   no mentatd, such as a NAS root. Callers that overlap share one `/status`
   fetch, and its answer serves for a second after it arrives, so a box
   mentatd finds dead drops out within a second plus a fetch's time (at
@@ -636,44 +645,45 @@ answer:
 
 ## RAM minimization
 
-- Go's stdlib `net/http`, goroutine-per-connection, small in-memory state
-  (a model/revision status map) — idle RSS in the low single-digit megabytes,
-  no process-recycling tricks needed the way a long-lived Python interpreter
-  holding onto a WAN client library needed them.
-- Serving a file uses `io.Copy` from an `*os.File`, which Go's `net/http`
-  turns into `sendfile(2)` for a plain TCP connection — no per-request
-  buffering of file contents in the heap.
-- Downloads still apply the technique home-ops proved necessary in
-  production: periodic `fsync` + `fadvise(..., POSIX_FADV_DONTNEED)` on the
-  destination file, so a multi-hundred-GB transfer doesn't balloon page-cache
-  resident size. This matters even though page cache is reclaimable, because
-  on unified-memory boxes (DGX Spark) it still competes with GPU-visible RAM.
-- At most 1–2 concurrent transfers per node by default — home-ops hit real
-  OOMs at 4 concurrent HF downloads.
+- Rust async HTTP server (`hyper` on `tokio`) with a small in-memory state
+  map keeps idle RSS in the low single-digit megabytes, with no runtime GC
+  overhead or process-recycling tricks.
+- Serving a `/blob` range streams the file in 1 MiB userspace reads
+  (`FileExt::read_at` in `src/server/blob.rs`), keeping per-request heap
+  bounded rather than buffering entire files or segments in memory.
+- Downloads apply periodic `fsync` + `posix_fadvise(..., POSIX_FADV_DONTNEED)`
+  on the destination file, so a multi-hundred-GB transfer does not balloon
+  page-cache resident size. This matters even though page cache is
+  reclaimable, because on unified-memory boxes (DGX Spark) it still competes
+  with GPU-visible RAM.
+- At most 2 concurrent transfers per node by default
+  (`--max-concurrent-transfers=2`), preventing WAN and peer fan-out spikes
+  from exhausting RAM.
 
 ## V1 scope
 
 - Sources: plain HTTP(S) and Hugging Face Hub resolve. A root reads
-  `HF_TOKEN` from its environment for gated or private Hub repos. S3/OCI
-  later.
+  `HF_TOKEN` from its environment (falling back to `$HF_HOME/token`, then
+  `~/.cache/huggingface/token`) for gated or private Hub repos, and honors
+  `HF_ENDPOINT` for custom Hub endpoints. S3/OCI later.
 - Discovery: static list, k8s DNS, and mentat. LAN broadcast is a
   fast-follow.
-- No cross-revision dedup.
+- Optional same-file dedup via `--dedup=copy`.
 
 ## Deployment targets
 
 One repo, one binary, three deploy trees under `deploy/`:
 
-- `deploy/k8s/` — Kustomize: a root Deployment and a peer DaemonSet, a
+- `deploy/k8s/`: Kustomize: a root Deployment and a peer DaemonSet, a
   headless Service for discovery, a ConfigMap for the catalog.
   `examples/gr8` adds gr8 on one node, with a NAS outside the cluster as
   the root. `components/mentat` switches the peers to mentat discovery on
   the host network, for nodes that run mentatd, and passes
-  `-mentat-prefer-tags=connectx`; `examples/gr8-mentat` is gr8 with it.
-- `deploy/compose/` — a `docker-compose.yml` with role and peer list set by
+  `--mentat-prefer-tags=connectx`; `examples/gr8-mentat` is gr8 with it.
+- `deploy/compose/`: a `docker-compose.yml` with role and peer list set by
   environment variables, `gr8.yml` to add gr8 on the same box, and env
   files for a NAS root and for a Spark peer.
-- `deploy/spark-os/` — a systemd unit and `/etc/spark/model-loader.env`
+- `deploy/spark-os/`: a systemd unit and `/etc/spark/model-loader.env`
   template, following kindling-spark-os's existing convention (binary at
   `/usr/local/bin/model-loader`, unit conditional on its env file
   existing), with mentat discovery, and `gr8.override.yml` for gr8's own
@@ -690,8 +700,8 @@ Each target gives gr8 the same two things:
   The deploys keep it off TCP, where it needs `MODEL_LOADER_LOCAL_TOKEN`
   (docs/protocol.md, "Local request API").
 
-gr8 starts once `model-loader -check unix:PATH` passes, that is once the
-socket answers a request. A TCP check of `-listen` would not show that: the
+gr8 starts once `model-loader check unix:PATH` passes, that is once the
+socket answers a request. A TCP check of `--listen` would not show that: the
 local API opens after it, and a socket left by a dead process is still a
 file. Compose waits on a health check, k8s on an init container, and
 spark-os's compose override on a one-shot container, as compose cannot wait

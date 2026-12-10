@@ -5,25 +5,39 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
+  CARGO_INCREMENTAL: 0
   NEXTEST_VERSION: 0.9.152
   NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
 
 jobs:
   build:
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: install Rust
         run: |
-          rustup toolchain install # the version in rust-toolchain.toml
+          set -euo pipefail
+          rustup toolchain install
           curl -LsSf -o /tmp/nextest.tgz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
           echo "${NEXTEST_SHA256}  /tmp/nextest.tgz" | sha256sum -c -
           tar zxf /tmp/nextest.tgz -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
       - name: fmt
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: clippy
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -36,9 +50,12 @@ jobs:
         run: cargo nextest run --locked --cargo-profile release -E 'test(/scale_/)'
 
   deploy-manifests:
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: validate kustomize base
         run: kubectl kustomize deploy/k8s/base >/dev/null
@@ -51,22 +68,61 @@ jobs:
 
       - name: validate docker compose
         run: |
+          set -euo pipefail
           docker compose -f deploy/compose/docker-compose.yml config >/dev/null
           docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/gr8.yml config >/dev/null
           for env in nas spark; do
             docker compose --env-file deploy/compose/$env.env.example -f deploy/compose/docker-compose.yml config >/dev/null
           done
 
+      - name: validate TOML configs
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+
+          for p in sorted(pathlib.Path("deploy").rglob("*.toml")):
+              tomllib.loads(p.read_text())
+              print(f"ok: {p}")
+          tomllib.loads(pathlib.Path("deny.toml").read_text())
+          print("ok: deny.toml")
+          PY
+
   image:
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    name: image / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - arch: arm64
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: build image (amd64 + arm64, not pushed)
+      - name: build image (${{ matrix.arch }}, not pushed)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: false
+          platforms: linux/${{ matrix.arch }}
+          tags: model-loader:ci
+          load: true
+          provenance: false
+          sbom: false
+
+      - name: smoke test (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          want=$(uname -m)
+          got_arch=$(docker run --rm --entrypoint /bin/uname model-loader:ci -m)
+          echo "runner $want, image $got_arch"
+          [ "$want" = "$got_arch" ]
+          got_ver=$(docker run --rm model-loader:ci --version)
+          echo "version: $got_ver"
+          [[ "$got_ver" == model-loader\ * ]]

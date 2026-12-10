@@ -36,7 +36,7 @@ spec:
           command:
             - /bin/sh
             - -c
-            - until model-loader -check unix:/var/lib/model-loader/model-loader.sock; do sleep 2; done
+            - until model-loader check unix:/var/lib/model-loader/model-loader.sock; do sleep 2; done
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -48,7 +48,7 @@ spec:
           image: ghcr.io/kindlingai/gr8:latest
           env:
             - {name: MODEL_CACHE, value: /var/lib/model-loader}
-            - {name: MODEL_LOADER, value: unix:/var/lib/model-loader/model-loader.sock}
+            - {name: MODEL_LOADER, value: "unix:/var/lib/model-loader/model-loader.sock"}
             - {name: G6_HOME, value: /var/lib/gr8/home}
           securityContext:
             allowPrivilegeEscalation: false

@@ -1,0 +1,21 @@
+# cargo deny check bans: model-loader uses pure-Rust TLS (rustls) and bans
+# OpenSSL and C/C++ build-system crates.
+#
+# Exception: `cc` is permitted solely because `ring` (pulled in by `rustls`)
+# compiles its C and assembly primitives through `cc`.
+
+[graph]
+all-features = true
+
+[bans]
+multiple-versions = "allow"
+deny = [
+    { crate = "autotools", reason = "builds C code" },
+    { crate = "bindgen", reason = "needs libclang" },
+    { crate = "cmake", reason = "builds C code" },
+    { crate = "cxx-build", reason = "builds C++ code" },
+    { crate = "nasm-rs", reason = "builds assembly with nasm" },
+    { crate = "native-tls", reason = "use pure-Rust rustls instead" },
+    { crate = "openssl-src", reason = "builds OpenSSL from C source; use rustls" },
+    { crate = "openssl-sys", reason = "links OpenSSL; use rustls" },
+]

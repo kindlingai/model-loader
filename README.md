@@ -9,14 +9,15 @@ memory.
   <img src="docs/img/fleet.png" alt="A model downloaded once by the root, nas, and copied to four peers">
 </picture>
 
-Every node runs the same binary. `--mode` sets what it does:
+Every node runs the same binary (`model-loader serve`). `--mode` sets what it does:
 
 - **root** downloads catalog models from their source (Hugging Face or plain
-  HTTP) into its local store. Set `HF_TOKEN` in its environment to fetch
-  gated or private Hugging Face repos; the token needs access granted to each
-  gated repo.
+  HTTP) into its local store. Set `HF_TOKEN` in its environment (or place a
+  token at `$HF_HOME/token` or `~/.cache/huggingface/token`) to fetch gated or
+  private Hugging Face repos; the token needs access granted to each gated
+  repo. Set `HF_ENDPOINT` to target a custom Hugging Face Hub endpoint.
 - **peer** copies missing files from other nodes, either the root or another
-  peer. It doesn't need internet access.
+  peer. It does not need internet access.
 - **both** does both. Use this on a single machine.
 
 Every node serves the files it has to the other nodes, so peers can copy from
@@ -27,8 +28,9 @@ each other instead of all copying from the root.
   <img src="docs/img/node.png" alt="The parts of one node: inputs, reconcile loop, transfer, store and HTTP server">
 </picture>
 
-Files are transferred in 64 MiB segments. Each segment is checked against the
-sha256 in the manifest before it's marked done or served to other nodes.
+Files are transferred in 64 MiB segments (or smaller per-file segment sizes
+configured in `catalog.toml`). Each segment is checked against its sha256
+before it is marked done or served to other nodes.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/segments-dark.png">
@@ -38,18 +40,24 @@ sha256 in the manifest before it's marked done or served to other nodes.
 See [docs/design.md](docs/design.md) for the full design and
 [docs/protocol.md](docs/protocol.md) for the wire format.
 
-## Status
+## CLI
 
-Core packages, CLI, and all three deploy targets (k8s, docker compose,
-spark-os) are in place and tested. Not yet run against a real model catalog
-end-to-end.
+```sh
+model-loader serve --mode=both --catalog=/etc/model-loader/catalog.toml
+model-loader check unix:/var/lib/model-loader/model-loader.sock
+model-loader --version
+```
+
+`model-loader --version` prints the version the binary was built from.
+`model-loader check <ADDR>` probes the local request API (`GET /requests`) and
+exits 0 on HTTP 200 or 1 otherwise.
 
 ## Bandwidth caps
 
-Off by default. `-origin-rate` caps what the node reads from origins
-(Hugging Face) and `-peer-rate` what it copies from other nodes, in bytes
-per second across every transfer on the node, with an optional `K`, `M` or
-`G` suffix (`-origin-rate=50M` is 50 MiB/s). See
+Off by default. `--origin-rate` caps what the node reads from origins
+(Hugging Face or HTTP) and `--peer-rate` what it copies from other nodes, in
+bytes per second across every transfer on the node, with an optional `K`, `M`
+or `G` suffix (`--origin-rate=50M` is 50 MiB/s). See
 [docs/design.md](docs/design.md#bandwidth-caps).
 
 ## Releases
@@ -62,12 +70,13 @@ titles follow [Conventional Commits](https://www.conventionalcommits.org/)
 (`!:` or `BREAKING CHANGE:`) bump the minor version (`0.x.0`); use a
 `Release-As: X.Y.Z` footer to request an explicit version.
 
-Merging the Release PR updates `CHANGELOG.md` and `.release-please-manifest.json`,
-creates the `vX.Y.Z` tag and GitHub Release, and publishes:
+Merging the Release PR updates `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and
+`.release-please-manifest.json`, creates the `vX.Y.Z` tag and GitHub Release,
+and publishes:
 
 - `ghcr.io/kindlingai/model-loader:<version>` and `:v<version>` for linux/amd64
   and linux/arm64 (plus `:latest` for the newest non-prerelease version). The
-  binary is at `/usr/local/bin/model-loader`.
+  static musl binary is at `/usr/local/bin/model-loader`.
 - GitHub Release assets (`model-loader_<version>_linux_{amd64,arm64}.tar.gz`
   and `SHA256SUMS`) with GitHub build-provenance attestations for the tarballs,
   `SHA256SUMS`, and container image:
@@ -80,13 +89,13 @@ gh attestation verify oci://ghcr.io/kindlingai/model-loader@sha256:<digest> -R k
 To republish or backfill an existing `vX.Y.Z` tag manually, trigger
 `.github/workflows/release.yml` via `workflow_dispatch` with the `tag` input.
 
-`model-loader -version` prints the version the binary was built from.
-
 ## Layout
 
 ```
-src/main.rs         CLI entrypoint (flags and listeners in src/cmd/)
-src/catalog/        desired-state parsing (catalog.yaml)
+src/main.rs         CLI entrypoint (`serve`, `check`, `--version`)
+src/env.rs          environment variable and Hugging Face token lookup
+src/cmd/            CLI subcommands and local request API listener/probe
+src/catalog/        desired-state TOML parsing (`catalog.toml`, `selection.toml`)
 src/store/          local content store, manifests, integrity, disk budget
 src/source/         download sources (http, huggingface)
 src/transfer/       resumable range-fetch engine
@@ -94,9 +103,8 @@ src/want.rs         what a node must hold: selection to needed segments
 src/request.rs      named requests from local consumers (gr8), saved in the store
 src/xxh64.rs        XXH64 (seed 0), for consumer range checksums
 src/discovery/      peer discovery backends (static, k8s DNS, mentat)
-src/server/         LAN-facing HTTP server (status/manifest/blob), local request API
+src/server/         LAN-facing HTTP server (status/manifest/segments/blob), local request API
 src/daemon/         reconcile loop tying it together
-tests/interop/      Go<->Rust interop harness (needs a Go reference binary)
 deploy/k8s/         Kustomize manifests; examples/gr8 runs gr8 beside a peer
 deploy/compose/     docker-compose.yml; gr8.yml adds gr8 on the same box
 deploy/spark-os/    systemd unit, env template and gr8 compose override

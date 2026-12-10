@@ -3,7 +3,7 @@
 # disk the same way it does /etc/spark/node.env (mentat).
 #
 # Flags are passed through a shell wrapper rather than the binary reading
-# the environment itself, so the same catalog.yaml and binary work unchanged
+# the environment itself, so the same catalog.toml and binary work unchanged
 # across the k8s, compose and spark-os deploy targets; only this unit's
 # env-to-flag mapping is spark-os's. The exceptions are the secrets HF_TOKEN
 # (as huggingface_hub reads it) and MODEL_LOADER_LOCAL_TOKEN, which the
@@ -12,7 +12,7 @@
 # variable itself and know no "${VAR:-default}", so every default would be
 # empty.
 #
-# Peers come from the box's mentatd (-discovery=mentat), which already finds
+# Peers come from the box's mentatd (--discovery=mentat), which already finds
 # the other boxes; MODEL_LOADER_PEERS adds a NAS root, which runs no mentatd.
 # model-loader tries first a box's ConnectX addresses that this box's
 # mentatd has probed direct, so copies go over that cable rather than a
@@ -42,20 +42,22 @@ EnvironmentFile=/etc/spark/model-loader.env
 # files are 0644 and its directories 0755, so gr8 reads them.
 Group=1000
 ExecStart=/bin/sh -c '\
-  exec /usr/local/bin/model-loader \
-    -mode="$$MODEL_LOADER_MODE" \
-    -catalog="$${MODEL_LOADER_CATALOG:-/etc/model-loader/catalog.yaml}" \
-    -selection="$${MODEL_LOADER_SELECTION:-}" \
-    -store="$${MODEL_LOADER_STORE:-/var/lib/model-loader}" \
-    -listen="$${MODEL_LOADER_LISTEN:-:7762}" \
-    -local-listen="$${MODEL_LOADER_LOCAL_LISTEN:-unix:model-loader.sock}" \
-    -discovery="$${MODEL_LOADER_DISCOVERY:-mentat}" \
-    -mentat-prefer-tags="$${MODEL_LOADER_MENTAT_PREFER_TAGS-connectx}" \
-    -peers="$${MODEL_LOADER_PEERS:-}" \
-    -disk-budget="$${MODEL_LOADER_DISK_BUDGET:-}" \
-    -origin-rate="$${MODEL_LOADER_ORIGIN_RATE:-}" \
-    -peer-rate="$${MODEL_LOADER_PEER_RATE:-}" \
-    -node-id="$${MODEL_LOADER_NODE_ID:-}" \
+  set -- /usr/local/bin/model-loader serve \
+    --mode="$$MODEL_LOADER_MODE" \
+    --catalog="$${MODEL_LOADER_CATALOG:-/etc/model-loader/catalog.toml}" \
+    --store="$${MODEL_LOADER_STORE:-/var/lib/model-loader}" \
+    --listen="$${MODEL_LOADER_LISTEN:-:7762}" \
+    --local-listen="$${MODEL_LOADER_LOCAL_LISTEN:-unix:model-loader.sock}" \
+    --discovery="$${MODEL_LOADER_DISCOVERY:-mentat}"; \
+  prefer_tags="$${MODEL_LOADER_MENTAT_PREFER_TAGS-connectx}"; \
+  if [ -n "$$prefer_tags" ]; then set -- "$$@" --mentat-prefer-tags="$$prefer_tags"; fi; \
+  if [ -n "$${MODEL_LOADER_SELECTION:-}" ]; then set -- "$$@" --selection="$$MODEL_LOADER_SELECTION"; fi; \
+  if [ -n "$${MODEL_LOADER_PEERS:-}" ]; then set -- "$$@" --peers="$$MODEL_LOADER_PEERS"; fi; \
+  if [ -n "$${MODEL_LOADER_DISK_BUDGET:-}" ]; then set -- "$$@" --disk-budget="$$MODEL_LOADER_DISK_BUDGET"; fi; \
+  if [ -n "$${MODEL_LOADER_ORIGIN_RATE:-}" ]; then set -- "$$@" --origin-rate="$$MODEL_LOADER_ORIGIN_RATE"; fi; \
+  if [ -n "$${MODEL_LOADER_PEER_RATE:-}" ]; then set -- "$$@" --peer-rate="$$MODEL_LOADER_PEER_RATE"; fi; \
+  if [ -n "$${MODEL_LOADER_NODE_ID:-}" ]; then set -- "$$@" --node-id="$$MODEL_LOADER_NODE_ID"; fi; \
+  exec "$$@" \
 '
 Restart=always
 RestartSec=2

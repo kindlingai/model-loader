@@ -6,5 +6,5 @@ data:
   # Fleet-wide desired state. See docs/design.md and src/catalog for the
   # schema. Overlay this ConfigMap (or patch this key) per environment rather
   # than editing it in place here.
-  catalog.yaml: |
-    models: []
+  catalog.toml: |
+    models = []

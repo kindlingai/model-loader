@@ -1,6 +1,2 @@
-/bin/
-/dist/
-*.test
-*.out
-.DS_Store
 /target/
+.DS_Store

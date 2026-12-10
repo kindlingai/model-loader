@@ -1,6 +1,6 @@
 # Wire protocol
 
-Plain HTTP, no TLS, on a private LAN by default — the same trust model
+Plain HTTP, no TLS, on a private LAN by default: the same trust model
 kindling-spark-os's `mentatd` uses (a shared secret over broadcast, not
 encryption). Default port `7762`.
 
@@ -35,12 +35,12 @@ Returns this node's view of every catalog entry it is tracking.
 consumer waiting for a model to be usable polls this endpoint (or the
 equivalent init-container pattern) for `state == "ready"` on the revision it
 needs, the same contract home-ops's `wait-model` init containers use today
-against `catalog-status.json` — just reachable over HTTP instead of a shared
+against `catalog-status.json`, just reachable over HTTP instead of a shared
 mount.
 
 `bytes_reused`, when present, is how much of the revision this process
 copied from a file with the same sha256 that its store already held,
-instead of fetching it (`-dedup`; see "Content dedup" in `docs/design.md`).
+instead of fetching it (`--dedup`; see "Content dedup" in `docs/design.md`).
 
 A model the node's selection names only in part has `"selection":
 "partial"`. Its `bytes_total` and `bytes_done` count the wanted segments,
@@ -50,7 +50,7 @@ not the whole revision. Once every wanted piece is held and verified its
 `disk` is how the node uses its disk (see "Disk budget and eviction" in
 `docs/design.md`):
 
-- `budget_bytes`: the most the store may hold (`-disk-budget`); 0 means no
+- `budget_bytes`: the most the store may hold (`--disk-budget`); 0 means no
   budget, and nothing is evicted.
 - `used_bytes`: the disk space the store's model files take, as blocks the
   filesystem allocated: held segments, a download in progress, and what a
@@ -64,7 +64,7 @@ one ends.
 ## `GET /manifest/{model}/{revision}`
 
 Returns the manifest for a model/revision this node already has (fully or
-partially). 404 if this node has never started it — ask a different peer.
+partially). Returns 404 if this node has never started it; ask a different peer.
 
 ```json
 {
@@ -135,7 +135,7 @@ revision: a root's copy lets a peer evict its own only while it is `true`
 (see "Disk budget and eviction" in `docs/design.md`). A fetching node asks every peer once per reconcile pass
 and prefers plain peers that hold a segment to roots that hold it.
 
-A node in relay mode (`-relay`) adds what each node it relays for holds,
+A node in relay mode (`--relay`) adds what each node it relays for holds,
 apart from `files`:
 
 ```json
@@ -203,7 +203,7 @@ none, and a file of small segments never has):
 
 A local consumer (gr8) tells model-loader which pieces it needs with a
 named request. The API is served apart from the LAN API, on
-`-local-listen`: by default the unix socket `model-loader.sock` in the
+`--local-listen`: by default the unix socket `model-loader.sock` in the
 store directory; `host:port` serves it over TCP instead, and an empty value
 turns it off. Anything that can reach it can pin and release pieces. On
 the socket, filesystem permissions are the boundary. Over TCP it needs a
@@ -218,7 +218,7 @@ mode 0660: its owner and group may use it. model-loader holds a lock on
 path whose lock another process holds, that is not a socket, or that
 another process answers on.
 
-`model-loader -check ADDR` (ADDR as `-local-listen` takes it) sends
+`model-loader check ADDR` (ADDR as `--local-listen` takes it) sends
 `GET /requests` to the local API, with `MODEL_LOADER_LOCAL_TOKEN` if set, and exits 0 if it answers 200, 1 if not,
 within 3 s. Health checks, and consumers waiting for model-loader to start,
 use it.
@@ -274,10 +274,10 @@ of one catalog model revision, as an entry of the selection file's
   files a request needs are fetched at its priority, ahead of the rest of
   the model (what the selection file wants is fetched at 0), even when
   the request is made while the model is being fetched: when a transfer
-  slot (`-max-concurrent-transfers`) comes free, a waiting segment of the
+  slot (`--max-concurrent-transfers`) comes free, a waiting segment of the
   highest priority takes it. Blob requests for it carry the priority in
   `X-Priority`, so a root pulling through admits them the same way to its
-  `-pull-workers` slots. It does not stop a transfer already running.
+  `--pull-workers` slots. It does not stop a transfer already running.
   Default 0, as for the selection file.
 
 Answers `200` with the request's status (below), or `400` for a body that

@@ -34,6 +34,6 @@ services:
     cap_drop: [ALL]
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - until model-loader -check unix:/var/lib/model-loader/model-loader.sock; do sleep 2; done
+      - until model-loader check unix:/var/lib/model-loader/model-loader.sock; do sleep 2; done
     volumes:
       - /var/lib/model-loader:/var/lib/model-loader:ro

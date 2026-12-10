@@ -1,12 +1,12 @@
 # model-loader on one box, with docker compose. Run the same file on every
-# box; .env says what this box is (.env.example, nas.env.example and
-# spark.env.example). README.md has the rest.
+# box; .env says what this box is (nas.env.example and spark.env.example).
+# README.md has the rest.
 #
 #   docker compose up -d                       # model-loader alone
 #   docker compose -f docker-compose.yml -f gr8.yml up -d   # with gr8
 #
-# Unset, the box runs -mode=both: its own root and peer, holding every
-# model in catalog.yaml. That is a complete setup on one machine.
+# Unset, the box runs --mode=both: its own root and peer, holding every
+# model in catalog.toml. That is a complete setup on one machine.
 #
 # No top-level name: the project stays "compose", after this directory, and
 # the store volume "compose_model-loader-store", as before, so an upgrade
@@ -17,7 +17,7 @@ services:
     restart: unless-stopped
     # The host's network: other boxes reach this one at its LAN address, the
     # node ID defaults to the box's hostname rather than the container's,
-    # and -discovery=mentat reaches the box's mentatd on 127.0.0.1. Other
+    # and --discovery=mentat reaches the box's mentatd on 127.0.0.1. Other
     # boxes fetch on MODEL_LOADER_PORT. The local request API is the unix
     # socket model-loader.sock in the store, never that port: it has no
     # authentication, so only what can open the socket may use it.
@@ -41,31 +41,32 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
     entrypoint: ["/bin/sh", "-c"]
     command:
-      - >
-        exec /usr/local/bin/model-loader
-        -mode="$$MODEL_LOADER_MODE"
-        -catalog=/etc/model-loader/catalog.yaml
-        -selection="$$MODEL_LOADER_SELECTION"
-        -store=/var/lib/model-loader
-        -listen=:$${MODEL_LOADER_PORT:-7762}
-        -local-listen=unix:model-loader.sock
-        -discovery="$$MODEL_LOADER_DISCOVERY"
-        -mentat-port=$${MODEL_LOADER_PORT:-7762}
-        -mentat-prefer-tags="$$MODEL_LOADER_MENTAT_PREFER_TAGS"
-        -peers="$$MODEL_LOADER_PEERS"
-        -disk-budget="$$MODEL_LOADER_DISK_BUDGET"
-        -origin-rate="$$MODEL_LOADER_ORIGIN_RATE"
-        -peer-rate="$$MODEL_LOADER_PEER_RATE"
-        -node-id="$$MODEL_LOADER_NODE_ID"
+      - |
+        set -- /usr/local/bin/model-loader serve \
+          --mode="$$MODEL_LOADER_MODE" \
+          --catalog=/etc/model-loader/catalog.toml \
+          --store=/var/lib/model-loader \
+          --listen=:$${MODEL_LOADER_PORT:-7762} \
+          --local-listen=unix:model-loader.sock \
+          --discovery="$$MODEL_LOADER_DISCOVERY" \
+          --mentat-port=$${MODEL_LOADER_PORT:-7762}
+        if [ -n "$$MODEL_LOADER_SELECTION" ]; then set -- "$$@" --selection="$$MODEL_LOADER_SELECTION"; fi
+        if [ -n "$$MODEL_LOADER_MENTAT_PREFER_TAGS" ]; then set -- "$$@" --mentat-prefer-tags="$$MODEL_LOADER_MENTAT_PREFER_TAGS"; fi
+        if [ -n "$$MODEL_LOADER_PEERS" ]; then set -- "$$@" --peers="$$MODEL_LOADER_PEERS"; fi
+        if [ -n "$$MODEL_LOADER_DISK_BUDGET" ]; then set -- "$$@" --disk-budget="$$MODEL_LOADER_DISK_BUDGET"; fi
+        if [ -n "$$MODEL_LOADER_ORIGIN_RATE" ]; then set -- "$$@" --origin-rate="$$MODEL_LOADER_ORIGIN_RATE"; fi
+        if [ -n "$$MODEL_LOADER_PEER_RATE" ]; then set -- "$$@" --peer-rate="$$MODEL_LOADER_PEER_RATE"; fi
+        if [ -n "$$MODEL_LOADER_NODE_ID" ]; then set -- "$$@" --node-id="$$MODEL_LOADER_NODE_ID"; fi
+        exec "$$@"
     volumes:
-      - ./catalog.yaml:/etc/model-loader/catalog.yaml:ro
+      - ./catalog.toml:/etc/model-loader/catalog.toml:ro
       # The store. Unset, a named volume; set MODEL_LOADER_STORE to a host
       # directory to keep it outside docker (a NAS's master copy, say).
       - ${MODEL_LOADER_STORE:-model-loader-store}:/var/lib/model-loader
     # Healthy once the local request API answers on its socket: gr8 (gr8.yml)
     # starts only then.
     healthcheck:
-      test: ["CMD", "model-loader", "-check", "unix:/var/lib/model-loader/model-loader.sock"]
+      test: ["CMD", "model-loader", "check", "unix:/var/lib/model-loader/model-loader.sock"]
       interval: 10s
       timeout: 5s
       start_period: 30s

@@ -1,11 +1,11 @@
 # docker compose deployment
 
 `docker-compose.yml` runs model-loader on one box. Unset, it runs
-`-mode=both`: its own root and peer, holding every model in `catalog.yaml`.
+`serve --mode=both`: its own root and peer, holding every model in `catalog.toml`.
 
 ```sh
 docker compose up -d
-docker compose exec model-loader model-loader -check unix:/var/lib/model-loader/model-loader.sock
+docker compose exec model-loader model-loader check unix:/var/lib/model-loader/model-loader.sock
 curl http://localhost:7762/status
 ```
 
@@ -32,7 +32,7 @@ docker compose -f docker-compose.yml -f gr8.yml up -d
 - gr8 mounts the store read-only and asks the local model-loader for the
   pieces its rank needs through the socket `model-loader.sock` in the store.
 - gr8 starts once model-loader is healthy, that is once that socket answers
-  (`model-loader -check`).
+  (`model-loader check`).
 - The socket is mode 0660 in group 1000, gr8's group (model-loader runs as
   `0:1000`), so gr8 can open it. The local API has no authentication, so it
   is never on a TCP port.
@@ -51,5 +51,5 @@ fetch from each other first, then from the NAS.
   `docker compose -f docker-compose.yml -f gr8.yml up -d`. On
   kindling-spark-os, use `deploy/spark-os` instead.
 
-Every box and the NAS use the same `catalog.yaml`. `HF_TOKEN` is needed on
+Every box and the NAS use the same `catalog.toml`. `HF_TOKEN` is needed on
 the NAS only, and only for gated or private repos.

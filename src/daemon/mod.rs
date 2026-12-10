@@ -17,7 +17,10 @@ mod pullstats;
 mod relay;
 mod requests;
 
-// TESTMODS
+#[cfg(test)]
+mod daemon_test;
+#[cfg(test)]
+mod testutil;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

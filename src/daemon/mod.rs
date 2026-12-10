@@ -18,6 +18,8 @@ mod relay;
 mod requests;
 
 #[cfg(test)]
+mod contract_test;
+#[cfg(test)]
 mod daemon_test;
 #[cfg(test)]
 mod partial_test;

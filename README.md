@@ -77,9 +77,10 @@ and publishes:
 - `ghcr.io/kindlingai/model-loader:<version>` and `:v<version>` for linux/amd64
   and linux/arm64 (plus `:latest` for the newest non-prerelease version). The
   static musl binary is at `/usr/local/bin/model-loader`.
-- GitHub Release assets (`model-loader_<version>_linux_{amd64,arm64}.tar.gz`
-  and `SHA256SUMS`) with GitHub build-provenance attestations for the tarballs,
-  `SHA256SUMS`, and container image:
+- GitHub Release assets (`model-loader_<version>_linux_{amd64,arm64}.tar.gz`,
+  `model-loader_<version>_darwin_arm64.tar.gz`, and `SHA256SUMS`) with GitHub
+  build-provenance attestations for the tarballs, `SHA256SUMS`, and container
+  image:
 
 ```bash
 gh attestation verify model-loader_<version>_linux_arm64.tar.gz -R kindlingai/model-loader

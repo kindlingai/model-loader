@@ -6,8 +6,8 @@
 # native runner, and publishes:
 #   - ghcr.io/kindlingai/model-loader:<version> and :v<version> for linux/amd64
 #     and linux/arm64, plus :latest for the newest non-prerelease version
-#   - linux amd64/arm64 tarballs, SHA256SUMS, and build-provenance attestations
-#     attached to the GitHub Release
+#   - linux amd64/arm64 and darwin arm64 tarballs, SHA256SUMS, and
+#     build-provenance attestations attached to the GitHub Release
 name: release
 
 on:
@@ -253,8 +253,60 @@ jobs:
             digests/
           retention-days: 1
 
+  build-macos:
+    needs: [setup, test]
+    name: build / darwin-arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    concurrency:
+      group: release-build-darwin-arm64
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.commit }}
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = "arm64" ]
+          rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build binary (darwin-arm64)
+        env:
+          MODEL_LOADER_VERSION: ${{ needs.setup.outputs.version }}
+        run: cargo build --locked --release --target aarch64-apple-darwin --bin model-loader
+      - name: Verify binary and pack tarball
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = "arm64" ]
+          bin="./target/aarch64-apple-darwin/release/model-loader"
+          file "$bin"
+          got=$("$bin" --version)
+          echo "darwin_arm64 binary: $got"
+          [ "$got" = "model-loader $VERSION" ]
+          name="model-loader_${VERSION}_darwin_arm64"
+          mkdir -p "build/$name" dist
+          install -m 0755 "$bin" "build/$name/model-loader"
+          cp README.md LICENSE "build/$name/"
+          tar -C build -czf "dist/$name.tar.gz" "$name"
+          tar -tzf "dist/$name.tar.gz"
+          ls -l dist
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-darwin-arm64
+          if-no-files-found: error
+          path: dist/
+          retention-days: 1
+
   release:
-    needs: [setup, build]
+    needs: [setup, build, build-macos]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     concurrency:
@@ -297,10 +349,15 @@ jobs:
           digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | sha256sum | cut -d' ' -f1)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Assemble tarballs and SHA256SUMS
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp build/build-*/dist/*.tar.gz dist/
+          find build -type f -name '*.tar.gz' -exec cp {} dist/ \;
+          for target in linux_amd64 linux_arm64 darwin_arm64; do
+            test -f "dist/model-loader_${VERSION}_${target}.tar.gz"
+          done
           (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
           cat dist/SHA256SUMS
       # GitHub artifact attestations require a public repository (or GitHub Enterprise Cloud).
@@ -331,7 +388,7 @@ jobs:
             echo "### Artifacts"
             echo
             echo "- Container image (\`linux/amd64\`, \`linux/arm64\`): \`$IMAGE:$VERSION@$DIGEST\`"
-            echo "- Tarballs: \`model-loader_${VERSION}_linux_amd64.tar.gz\`, \`model-loader_${VERSION}_linux_arm64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
+            echo "- Tarballs: \`model-loader_${VERSION}_linux_amd64.tar.gz\`, \`model-loader_${VERSION}_linux_arm64.tar.gz\`, \`model-loader_${VERSION}_darwin_arm64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
               echo
               echo "### Verification"

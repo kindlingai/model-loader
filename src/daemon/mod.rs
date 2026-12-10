@@ -38,6 +38,8 @@ mod rate_test;
 #[cfg(test)]
 mod relay_test;
 #[cfg(test)]
+mod requests_test;
+#[cfg(test)]
 mod review_pullchunk_test;
 #[cfg(test)]
 mod review_pulldup_test;
@@ -563,7 +565,6 @@ impl Daemon {
 
     /// Sets the hook called as each run pass starts (tests).
     #[cfg(test)]
-    #[allow(dead_code)] // TODO(tests)
     fn set_on_pass(&self, f: impl Fn() + Send + Sync + 'static) {
         *lock(&self.on_pass) = Some(Arc::new(f));
     }

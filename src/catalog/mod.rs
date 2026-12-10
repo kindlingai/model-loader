@@ -330,12 +330,40 @@ fn decode_yaml<T: DeserializeOwned + Default>(data: &[u8]) -> Result<T, String> 
     if !has_document(data) {
         return Err("EOF".to_string());
     }
+    if let Some(mut v) = with_merge_keys(data) {
+        // yaml.v3 applies `<<` merge keys (review S3).
+        v.apply_merge().map_err(|e| e.to_string())?;
+        return Option::<T>::deserialize(v)
+            .map(Option::unwrap_or_default)
+            .map_err(|e| e.to_string());
+    }
     match serde_yaml_ng::Deserializer::from_slice(data).next() {
         None => Err("EOF".to_string()),
         Some(doc) => Option::<T>::deserialize(doc)
             .map(Option::unwrap_or_default)
             .map_err(|e| e.to_string()),
     }
+}
+
+/// The first document of `data` as a value, if it has a `<<` merge key.
+/// Other documents keep the streaming decoder and its error positions.
+fn with_merge_keys(data: &[u8]) -> Option<serde_yaml_ng::Value> {
+    fn has_merge(v: &serde_yaml_ng::Value) -> bool {
+        match v {
+            serde_yaml_ng::Value::Mapping(m) => m
+                .iter()
+                .any(|(k, v)| k.as_str() == Some("<<") || has_merge(v)),
+            serde_yaml_ng::Value::Sequence(s) => s.iter().any(has_merge),
+            serde_yaml_ng::Value::Tagged(t) => has_merge(&t.value),
+            _ => false,
+        }
+    }
+    if !data.windows(2).any(|w| w == b"<<") {
+        return None;
+    }
+    let doc = serde_yaml_ng::Deserializer::from_slice(data).next()?;
+    let v = serde_yaml_ng::Value::deserialize(doc).ok()?;
+    has_merge(&v).then_some(v)
 }
 
 /// Reports whether `data` has anything but blank lines and comments, which

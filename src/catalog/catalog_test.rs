@@ -33,6 +33,32 @@ fn test_parse_valid() {
     assert_eq!(m.size_hint, 19400000000);
 }
 
+// Beyond the Go tests: yaml.v3 merge keys (review S3).
+#[test]
+fn parse_merge_keys() {
+    // Unknown keys are still refused on this path.
+    let doc = "anchors: &x {revision: r}\nmodels:\n  - <<: *x\n    name: a\n";
+    let err = parse(doc.as_bytes()).expect_err("unknown top-level key");
+    assert!(err.to_string().contains("anchors"), "{err}");
+    let doc = "
+models:
+  - &a
+    name: a
+    source: {type: huggingface, repo: org/m}
+    revision: abc1234
+  - <<: *a
+    name: b
+    revision: def5678
+";
+    let c = parse(doc.as_bytes()).expect("parse");
+    let got: Vec<_> = c
+        .models
+        .iter()
+        .map(|m| (&*m.name, &*m.revision, &*m.source.repo))
+        .collect();
+    assert_eq!(got, [("a", "abc1234", "org/m"), ("b", "def5678", "org/m")]);
+}
+
 #[test]
 fn test_parse_rejects_unknown_fields() {
     let doc = "

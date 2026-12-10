@@ -1,0 +1,54 @@
+Usage of model-loader:
+  -catalog string
+    	path to the fleet-wide catalog.yaml (required)
+  -check string
+    	check that the local request API at unix:PATH (relative to -store) or host:port answers, exit 0 if it does, and exit; for health checks and for a consumer to wait on
+  -dedup string
+    	copy: before fetching a file, copy one the store already holds whole with the same sha256 (cloned where the filesystem can, on the server on NFS 4.2); off: fetch every file (default "off")
+  -discovery string
+    	peer discovery backend: static, k8s, or mentat (the local mentatd's peer table, on kindling-spark-os) (default "static")
+  -disk-budget string
+    	most the store may hold, as bytes (500G, 2T) or a percentage of its filesystem (80%); fetches evict unwanted segments the fleet keeps copies of to stay under it. Empty: no budget, nothing evicted
+  -k8s-port int
+    	port other nodes listen on, for -discovery=k8s (default 7762)
+  -k8s-service string
+    	headless Service DNS name, for -discovery=k8s
+  -listen string
+    	address to serve the HTTP API on (default ":7762")
+  -local-listen string
+    	where to serve the local request API: unix:PATH (relative to -store) or host:port (needs $MODEL_LOADER_LOCAL_TOKEN); empty to turn it off (default "unix:model-loader.sock")
+  -max-concurrent-transfers int
+    	maximum simultaneous segment transfers (default 2)
+  -mentat-port int
+    	port model-loader listens on at a box that publishes none in its mentat record, for -discovery=mentat (default 7762)
+  -mentat-prefer-tags string
+    	comma-separated mentat address tags, such as connectx: reach a box first at its addresses with one of these tags that the local mentatd probes ok and direct, for -discovery=mentat. Empty: link_ip, node_ip, then addrs
+  -mentat-url string
+    	the local mentatd's HTTP side port, for -discovery=mentat (default "http://127.0.0.1:6380")
+  -mode string
+    	node role: root, peer, or both (required)
+  -node-id string
+    	this node's identifier (default: hostname)
+  -origin-http2
+    	root only: let origin fetches negotiate HTTP/2, which carries every range to one host on one connection; default HTTP/1.1, a connection per range in flight
+  -origin-rate string
+    	most bytes per second this node reads from origins (Hugging Face, an HTTP source), across every transfer, as bytes with an optional K, M or G suffix (50M is 50 MiB/s). Empty or 0: no cap
+  -peer-rate string
+    	most bytes per second this node reads from other nodes, across every transfer, in the form of -origin-rate. Empty or 0: no cap
+  -peers string
+    	comma-separated host:port list; with -discovery=k8s or mentat, more peers to add, such as a NAS root outside the cluster
+  -pull-workers int
+    	root only: maximum segments fetched from origins at once, for peers and for this node's own selection (default 4)
+  -reconcile-interval duration
+    	how often to re-check the catalog against local disk (default 30s)
+  -relay string
+    	comma-separated host:port list of nodes to relay for: serve a range this node does not hold that one of them holds by fetching it from that node as a peer asks, without storing it, and list what they hold in /segments, so peers that reach them only over a slow link copy through this node. Empty: relay nothing
+  -selection string
+    	path to this node's selection.yaml, re-read every reconcile; a missing file selects nothing (default: everything in the catalog)
+  -store string
+    	local content store directory (default "/var/lib/model-loader")
+  -verify-on-start
+    	re-hash every held segment of each model once at start, and fetch again any that no longer match
+  -version
+    	print the version and exit
+model-loader: flag: help requested

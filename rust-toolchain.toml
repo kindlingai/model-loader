@@ -1,5 +1,5 @@
 # CI and local builds use this toolchain. The Docker image pins its own.
 [toolchain]
-channel = "1.99.0"
+channel = "1.99.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]

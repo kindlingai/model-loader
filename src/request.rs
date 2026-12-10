@@ -184,6 +184,29 @@ impl Request {
     }
 }
 
+/// Decodes a saved request as Go's json.Unmarshal does: unknown fields,
+/// nested ones too, are ignored, so a newer file keeps its pins (review S4).
+fn from_json_saved(data: &[u8]) -> Result<Request, String> {
+    use serde_json::Value;
+    let mut v: Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+    let keep = |v: &mut Value, fields: &[&str]| {
+        if let Value::Object(m) = v {
+            m.retain(|k, _| fields.contains(&k.as_str()));
+        }
+    };
+    if let Some(Value::Array(files)) = v.get_mut("ranges") {
+        for f in files {
+            keep(f, &["path", "ranges"]);
+            if let Some(Value::Array(rs)) = f.get_mut("ranges") {
+                for r in rs {
+                    keep(r, &["offset", "length", "xxh64"]);
+                }
+            }
+        }
+    }
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
 /// A serde_json error, with an unknown field written as Go writes it.
 fn go_json_error(e: &serde_json::Error) -> String {
     let s = e.to_string();
@@ -332,9 +355,7 @@ impl Registry {
             let path = dir.join(&file);
             let loaded = fs::read(&path)
                 .map_err(|e| path_error("open", &path, &e))
-                .and_then(|data| {
-                    serde_json::from_slice::<Request>(&data).map_err(|e| e.to_string())
-                })
+                .and_then(|data| from_json_saved(&data))
                 .and_then(|req| {
                     if req.name == name {
                         Ok(req)
@@ -668,6 +689,28 @@ mod tests {
             !dir.path().join("a.json").exists(),
             "released request still on disk"
         );
+    }
+
+    // A saved request with unknown nested keys still loads, as in Go
+    // (review S4); the local API still refuses them.
+    #[test]
+    fn saved_request_ignores_unknown_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let body = r#"{"name":"w","model":"m","later":1,"ranges":[{"path":"a","new":true,
+            "ranges":[{"offset":1,"length":2,"new":"x"}]}]}"#;
+        std::fs::write(dir.path().join("w.json"), body).expect("write");
+        let (reg, err) = Registry::open(dir.path()).expect("open");
+        assert!(err.is_none(), "{err:?}");
+        let got = reg.get("w").expect("get w");
+        assert_eq!(
+            (
+                got.ranges[0].ranges[0].offset,
+                got.ranges[0].ranges[0].length
+            ),
+            (1, 2)
+        );
+        let strict = Request::from_json_strict(body.replace("\"later\":1,", "").as_bytes());
+        assert_eq!(strict.expect_err("strict"), "json: unknown field \"new\"");
     }
 
     // Beyond the Go tests: error text, the JSON a Go node writes and reads,

@@ -44,6 +44,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 [profile.release]
 strip = true
 lto = "thin"
+# A panic in any task ends the process, as in Go, so a supervisor
+# restarts it.
+panic = "abort"
 
 # Debug builds hash gigabytes in tests; keep sha2 fast.
 [profile.dev.package.sha2]

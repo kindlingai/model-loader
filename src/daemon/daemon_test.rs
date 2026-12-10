@@ -405,3 +405,19 @@ async fn daemon_wan_resumes_cut_off_file() {
         "a.bin does not match the origin's content"
     );
 }
+
+/// A pass that panics frees its busy key, so later ticks still run it
+/// (review M1).
+#[tokio::test]
+async fn busy_key_freed_on_panic() {
+    let busy: super::Busy = Default::default();
+    super::lock(&busy).insert("m@r".into(), None);
+    let held = super::BusyKey(busy.clone(), "m@r".into());
+    let res = tokio::spawn(async move {
+        let _held = held;
+        panic!("reconcile");
+    })
+    .await;
+    assert!(res.is_err_and(|e| e.is_panic()));
+    assert!(super::lock(&busy).is_empty(), "busy key left after a panic");
+}

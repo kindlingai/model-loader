@@ -401,6 +401,15 @@ struct Shared {
 /// (`None`).
 type Busy = Arc<Mutex<HashMap<String, Option<watch::Sender<Option<Want>>>>>>;
 
+/// Removes key from busy when dropped, so a task that panics frees it.
+struct BusyKey(Busy, String);
+
+impl Drop for BusyKey {
+    fn drop(&mut self) {
+        lock(&self.0).remove(&self.1);
+    }
+}
+
 /// A hook tests set: called as each run pass starts.
 type PassHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -643,8 +652,8 @@ impl Daemon {
             if start_disk {
                 let (d, ctx, busy) = (me.clone(), ctx.clone(), busy.clone());
                 tasks.spawn(async move {
+                    let _key = BusyKey(busy, DISK_PASS_KEY.to_string());
                     d.disk_pass(&ctx).await;
-                    lock(&busy).remove(DISK_PASS_KEY);
                 });
             }
             for w in wants {
@@ -666,8 +675,9 @@ impl Daemon {
                 let (d, ctx, busy, on_err) =
                     (me.clone(), ctx.clone(), busy.clone(), on_err.clone());
                 tasks.spawn(async move {
+                    let held = BusyKey(busy, key.clone());
                     let res = d.reconcile_model(&ctx, &w, Some(rx)).await;
-                    lock(&busy).remove(&key);
+                    drop(held);
                     if let Err(e) = res {
                         on_err(e.wrap(format!("model {key}")));
                     }

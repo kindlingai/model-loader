@@ -148,6 +148,23 @@ fn parse_flags_k8s_requires_service() {
 }
 
 #[test]
+fn parse_flags_rejects_non_positive_interval() {
+    // Go's ticker panics on these (review M1): refused at parse.
+    for (v, shown) in [("0s", "0s"), ("-1s", "-1s")] {
+        let err = parse_flags(&args(&[
+            "-mode=root",
+            "-catalog=/tmp/catalog.yaml",
+            &format!("-reconcile-interval={v}"),
+        ]))
+        .expect_err(v);
+        assert_eq!(
+            err,
+            format!("-reconcile-interval: must be positive (got {shown})")
+        );
+    }
+}
+
+#[test]
 fn parse_flags_version_skips_required_flags() {
     let cfg = parse_flags(&args(&["-version"]))
         .expect("-version alone should parse without -mode/-catalog");

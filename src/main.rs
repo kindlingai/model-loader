@@ -13,7 +13,7 @@ use std::time::Duration;
 
 // The daemon is ported separately; swap for `use model_loader::daemon;`.
 use cmd::flag::FlagSet;
-use cmd::gofmt::{errno_text, join, quote};
+use cmd::gofmt::{errno_text, format_duration, join, quote};
 use cmd::gonet::{listen_tcp, split_host_port};
 use cmd::local::{LOCAL_TOKEN_ENV, check_local, listen_local, local_token};
 use model_loader::daemon;
@@ -255,6 +255,13 @@ fn parse_flags(args: &[String]) -> Result<Config, String> {
             errs.push(format!("-relay: invalid address {}: {e}", quote(&a)));
         }
     }
+    if cfg.reconcile_interval <= 0 {
+        // Go's ticker panics on these; refuse them up front.
+        errs.push(format!(
+            "-reconcile-interval: must be positive (got {})",
+            format_duration(cfg.reconcile_interval)
+        ));
+    }
     if cfg.discovery_kind == "k8s" && cfg.k8s_service.is_empty() {
         errs.push("-k8s-service is required when -discovery=k8s".to_string());
     }
@@ -439,7 +446,7 @@ async fn serve(cfg: Config, stop: Option<CancellationToken>) -> Result<(), Strin
 
     {
         let (d, ctx) = (d.clone(), ctx.clone());
-        let interval = Duration::from_nanos(cfg.reconcile_interval.max(0) as u64);
+        let interval = Duration::from_nanos(cfg.reconcile_interval as u64);
         tokio::spawn(async move {
             d.run(ctx, interval, |err| logf!("model-loader: reconcile: {err}"))
                 .await;

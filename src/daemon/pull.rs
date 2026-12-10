@@ -113,6 +113,16 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
                     }
                 }
             };
+            // The caller that made the call waits for it whatever its own
+            // ctx says, as Go's runs it inline; the others give up with
+            // their ctx.
+            let give_up = async {
+                if mine {
+                    std::future::pending().await
+                } else {
+                    ctx.done().await
+                }
+            };
             tokio::select! {
                 r = rx.wait_for(Option::is_some) => {
                     let v = match r {
@@ -128,7 +138,7 @@ impl<T: Clone + Send + Sync + 'static> Flights<T> {
                     }
                     return v;
                 }
-                e = ctx.done() => return Err(e.into()),
+                e = give_up => return Err(e.into()),
             }
         }
     }

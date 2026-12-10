@@ -42,8 +42,19 @@ pub fn client_builder(http2: bool) -> reqwest::ClientBuilder {
         // directly, whatever the environment says.
         .no_proxy()
         .user_agent(concat!("model-loader/", env!("CARGO_PKG_VERSION")));
-    if http2 { b } else { b.http1_only() }
+    if !http2 {
+        return b.http1_only();
+    }
+    // Go's HTTP/2 transport windows: 4 MiB a stream, 1 GiB a connection.
+    // hyper's smaller defaults cap throughput at high RTT (review S5).
+    b.http2_initial_stream_window_size(H2_STREAM_WINDOW)
+        .http2_initial_connection_window_size(H2_CONN_WINDOW)
 }
+
+/// Go's `transportDefaultStreamFlow`.
+const H2_STREAM_WINDOW: u32 = 4 << 20;
+/// Go's `transportDefaultConnFlow`.
+const H2_CONN_WINDOW: u32 = 1 << 30;
 
 /// Rewrites the URL a request goes to, after its headers are decided (the
 /// Go tests' `rewriteHostTransport`).

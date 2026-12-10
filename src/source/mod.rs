@@ -153,6 +153,29 @@ impl Registry {
         }
     }
 
+    /// A registry that sends every request to `target`'s scheme, host and
+    /// port, whatever its URL (for other modules' tests: Go's tests pass a
+    /// client whose transport does this).
+    #[cfg(test)]
+    pub(crate) fn routed_to(target: &str) -> Registry {
+        let target = reqwest::Url::parse(target).expect("target URL");
+        let mut t = Transport::from_clients(
+            client_builder(false).build().expect("client"),
+            client_builder(false)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("client"),
+        );
+        t.rewrite = Some(Arc::new(move |u: &reqwest::Url| {
+            let mut u = u.clone();
+            let _ = u.set_scheme(target.scheme());
+            let _ = u.set_host(target.host_str());
+            let _ = u.set_port(target.port());
+            u
+        }));
+        Registry::with_transport(Arc::new(t), "")
+    }
+
     /// The source for `m`'s source type (Go's `Registry.For`).
     pub fn for_model(&self, m: &Model) -> Result<Arc<dyn Source>, Error> {
         match &m.source.kind {

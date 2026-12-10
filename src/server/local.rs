@@ -1,20 +1,21 @@
 //! The local request API: named requests from consumers on this node, such
-//! as gr8. Port of `local.go`.
+//! as gr8.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ::http::{Method, StatusCode};
 use bytes::{Bytes, BytesMut};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use http::StatusCode;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 
 use super::STATE_READY;
-use super::gohttp::{Handler, Mux, Reply, Request, parse_duration};
+use super::http::{Handler, Reply, Request, percent_decode_strict};
 use crate::catalog::nullable;
 use crate::request::{self, Request as NamedRequest};
 
@@ -154,32 +155,19 @@ const MAX_REQUEST_BODY: usize = 16 << 20;
 /// Bounds `?wait=`.
 const MAX_WAIT: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Clone, Copy)]
-enum Route {
-    Catalog,
-    List,
-    Put,
-    Get,
-    Delete,
-}
+/// Bounds how long reading a `PUT /requests/{name}` body may take.
+const READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The local request API (Go's `NewLocal`'s handler).
+/// The local request API handler.
 struct Local {
     reqs: Arc<dyn Requests>,
-    mux: Mux<Route>,
 }
 
 /// The handler of the local request API. It is for consumers on this
 /// node, such as gr8, and is served on its own listener (a unix socket by
 /// default), apart from the LAN API.
 pub fn new_local(reqs: Arc<dyn Requests>) -> Arc<dyn Handler> {
-    let mut mux = Mux::new();
-    mux.handle("GET /catalog", Route::Catalog);
-    mux.handle("GET /requests", Route::List);
-    mux.handle("PUT /requests/{name}", Route::Put);
-    mux.handle("GET /requests/{name}", Route::Get);
-    mux.handle("DELETE /requests/{name}", Route::Delete);
-    Arc::new(Local { reqs, mux })
+    Arc::new(Local { reqs })
 }
 
 #[derive(Serialize)]
@@ -188,21 +176,41 @@ struct CatalogList {
 }
 
 impl Handler for Local {
-    fn serve_http(&self, req: Request) -> BoxFuture<'_, Reply> {
-        self.mux
-            .dispatch(req, move |route, r| async move {
-                match route {
-                    Route::Catalog => {
-                        let models = self.reqs.catalog_models();
-                        Reply::json(StatusCode::OK, &CatalogList { models })
-                    }
-                    Route::List => self.list().await,
-                    Route::Put => self.put(r).await,
-                    Route::Get => self.get(r).await,
-                    Route::Delete => self.delete(r).await,
-                }
-            })
-            .boxed()
+    fn serve_http(&self, mut req: Request) -> BoxFuture<'_, Reply> {
+        async move {
+            let path = req.uri.path().to_string();
+            let is_get = req.method == Method::GET || req.method == Method::HEAD;
+            if path == "/catalog" {
+                return if is_get {
+                    let models = self.reqs.catalog_models();
+                    Reply::json(StatusCode::OK, &CatalogList { models })
+                } else {
+                    Reply::method_not_allowed("GET, HEAD")
+                };
+            }
+            if path == "/requests" {
+                return if is_get {
+                    self.list().await
+                } else {
+                    Reply::method_not_allowed("GET, HEAD")
+                };
+            }
+            if let Some(raw_name) = path.strip_prefix("/requests/")
+                && !raw_name.is_empty()
+                && !raw_name.contains('/')
+                && let Ok(name) = percent_decode_strict(raw_name)
+            {
+                req.set_path_values(vec![("name", name)]);
+                return match req.method {
+                    Method::GET | Method::HEAD => self.get(req).await,
+                    Method::PUT => self.put(req).await,
+                    Method::DELETE => self.delete(req).await,
+                    _ => Reply::method_not_allowed("DELETE, GET, HEAD, PUT"),
+                };
+            }
+            Reply::not_found()
+        }
+        .boxed()
     }
 }
 
@@ -249,18 +257,20 @@ impl Local {
             }
         };
         let cancel = r.cancel.child_token();
-        let timer = {
-            let c = cancel.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(d).await;
-                c.cancel();
-            })
-        };
-        if d.is_zero() {
+        let st = if d.is_zero() {
             cancel.cancel();
-        }
-        let st = self.reqs.wait_request(&cancel, name).await;
-        timer.abort();
+            self.reqs.wait_request(&cancel, name).await
+        } else {
+            let wait_fut = self.reqs.wait_request(&cancel, name);
+            tokio::pin!(wait_fut);
+            tokio::select! {
+                st = &mut wait_fut => st,
+                () = tokio::time::sleep(d) => {
+                    cancel.cancel();
+                    wait_fut.await
+                }
+            }
+        };
         cancel.cancel();
         match st {
             None => Reply::not_found(),
@@ -293,28 +303,40 @@ impl Local {
     }
 }
 
-/// Decodes a PUT body as Go's handler does: through a 16 MiB
-/// `MaxBytesReader`, unknown fields an error, exactly one JSON value.
+/// Decodes a `PUT /requests/{name}` body with a 16 MiB cap, strict JSON
+/// decoding (no unknown fields), and a read timeout.
 async fn read_request(r: &mut Request) -> Result<NamedRequest, String> {
     let mut data = BytesMut::new();
     let mut over = false;
-    while let Some(frame) = r.body.frame().await {
-        let frame = frame.map_err(|e| e.to_string())?;
-        if let Ok(b) = frame.into_data() {
-            data.extend_from_slice(&b);
-            if data.len() > MAX_REQUEST_BODY {
-                over = true;
-                break;
+    let cancel = r.cancel.clone();
+    let read_body = async {
+        while let Some(frame) = r.body.frame().await {
+            let frame = frame.map_err(|e| e.to_string())?;
+            if let Ok(b) = frame.into_data() {
+                data.extend_from_slice(&b);
+                if data.len() > MAX_REQUEST_BODY {
+                    over = true;
+                    break;
+                }
             }
         }
+        Ok::<(), String>(())
+    };
+    tokio::select! {
+        res = tokio::time::timeout(READ_REQUEST_TIMEOUT, read_body) => match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("request body read timed out".to_string()),
+        },
+        () = cancel.cancelled() => return Err("request canceled".to_string()),
     }
     let data: Bytes = data.freeze();
     if !over {
         return NamedRequest::from_json_strict(&data);
     }
-    // Go decodes what fits the limit: a value that ends inside it is read
-    // (and anything after it is "more than one JSON value"); one that does
-    // not is cut short by the limit.
+    // Decode what fits within the limit: a complete JSON value inside the limit
+    // followed by extra bytes reports "more than one JSON value"; a truncated
+    // value reports "http: request body too large".
     let data = &data[..MAX_REQUEST_BODY];
     let mut it = serde_json::Deserializer::from_slice(data).into_iter::<serde_json::Value>();
     match it.next() {
@@ -323,7 +345,6 @@ async fn read_request(r: &mut Request) -> Result<NamedRequest, String> {
             NamedRequest::from_json_strict(&data[..end])?;
             Err("more than one JSON value".to_string())
         }
-        // A syntax error before the limit, as from_json_strict words it.
         Some(Err(e)) if !e.is_eof() => Err(NamedRequest::from_json_strict(data)
             .err()
             .unwrap_or_else(|| e.to_string())),
@@ -331,8 +352,8 @@ async fn read_request(r: &mut Request) -> Result<NamedRequest, String> {
     }
 }
 
-/// `h`, answering 401 to any request that does not carry
-/// `Authorization: Bearer token`. An empty token returns `h` as it is.
+/// Wraps `h`, answering `401 Unauthorized` to any request without
+/// `Authorization: Bearer <token>`. An empty token returns `h` unchanged.
 pub fn with_token(h: Arc<dyn Handler>, token: &str) -> Arc<dyn Handler> {
     if token.is_empty() {
         return h;
@@ -352,10 +373,10 @@ impl Handler for Token {
     fn serve_http(&self, req: Request) -> BoxFuture<'_, Reply> {
         let got = req
             .headers
-            .get(http::header::AUTHORIZATION)
+            .get(::http::header::AUTHORIZATION)
             .map(|v| v.as_bytes())
             .unwrap_or_default();
-        if !constant_time_eq(got, &self.want) {
+        if !bool::from(got.ct_eq(&self.want)) {
             let mut r = Reply::error("unauthorized", StatusCode::UNAUTHORIZED);
             r.set_header("WWW-Authenticate", "Bearer");
             return async move { r }.boxed();
@@ -364,10 +385,108 @@ impl Handler for Token {
     }
 }
 
-/// Go's `subtle.ConstantTimeCompare(a, b) == 1`.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+/// Parses a duration string such as `"30s"`, `"20ms"`, or `"1h30m"` into
+/// signed nanoseconds, rejecting overflow and invalid units.
+fn parse_duration(orig: &str) -> Result<i64, ()> {
+    const MAX: u64 = 1 << 63;
+    let mut s = orig.as_bytes();
+    let mut d: u64 = 0;
+    let mut neg = false;
+    if let Some(&c) = s.first()
+        && (c == b'-' || c == b'+')
+    {
+        neg = c == b'-';
+        s = &s[1..];
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    if s == b"0" {
+        return Ok(0);
+    }
+    if s.is_empty() {
+        return Err(());
+    }
+    while !s.is_empty() {
+        if !(s[0] == b'.' || s[0].is_ascii_digit()) {
+            return Err(());
+        }
+        let mut v: u64 = 0;
+        let mut i = 0;
+        while i < s.len() && s[i].is_ascii_digit() {
+            if v > MAX / 10 {
+                return Err(());
+            }
+            v = v * 10 + u64::from(s[i] - b'0');
+            if v > MAX {
+                return Err(());
+            }
+            i += 1;
+        }
+        let pre = i > 0;
+        s = &s[i..];
+        let (mut f, mut scale, mut post) = (0u64, 1f64, false);
+        if s.first() == Some(&b'.') {
+            s = &s[1..];
+            let mut i = 0;
+            let mut overflow = false;
+            while i < s.len() && s[i].is_ascii_digit() {
+                if !overflow {
+                    if f > (MAX - 1) / 10 {
+                        overflow = true;
+                    } else {
+                        let y = f * 10 + u64::from(s[i] - b'0');
+                        if y > MAX {
+                            overflow = true;
+                        } else {
+                            f = y;
+                            scale *= 10.0;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            post = i > 0;
+            s = &s[i..];
+        }
+        if !pre && !post {
+            return Err(());
+        }
+        let i = s
+            .iter()
+            .position(|&c| c == b'.' || c.is_ascii_digit())
+            .unwrap_or(s.len());
+        if i == 0 {
+            return Err(());
+        }
+        let unit: u64 = match std::str::from_utf8(&s[..i]) {
+            Ok("ns") => 1,
+            Ok("us" | "µs" | "μs") => 1_000,
+            Ok("ms") => 1_000_000,
+            Ok("s") => 1_000_000_000,
+            Ok("m") => 60_000_000_000,
+            Ok("h") => 3_600_000_000_000,
+            _ => return Err(()),
+        };
+        s = &s[i..];
+        if v > MAX / unit {
+            return Err(());
+        }
+        v *= unit;
+        if f > 0 {
+            let frac = (f as f64 * (unit as f64 / scale)) as u64;
+            v = v.checked_add(frac).ok_or(())?;
+            if v > MAX {
+                return Err(());
+            }
+        }
+        d = d.checked_add(v).ok_or(())?;
+        if d > MAX {
+            return Err(());
+        }
+    }
+    if neg {
+        return Ok((d as i64).wrapping_neg());
+    }
+    if d > MAX - 1 {
+        return Err(());
+    }
+    Ok(d as i64)
 }

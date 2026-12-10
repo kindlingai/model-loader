@@ -1,5 +1,4 @@
-//! Getting a manifest from peers, and the sources a node fetches a
-//! revision's segments from, in order. Port of `peer.go`.
+//! Manifest acquisition from peers and per-segment source ordering.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,6 +68,9 @@ impl Daemon {
         let m = &w.model;
         if let Ok(peers) = self.discoverer().peers(&ctx.cancel).await {
             for p in peers {
+                if let Some(e) = ctx.err() {
+                    return Err(e.into());
+                }
                 let (mctx, cancel) = ctx.with_timeout(MANIFEST_TIMEOUT);
                 let res = self
                     .peers
@@ -76,15 +78,18 @@ impl Daemon {
                     .await;
                 drop(cancel);
                 let Ok(mf) = res else {
+                    if let Some(e) = ctx.err() {
+                        return Err(e.into());
+                    }
                     continue;
                 };
                 if mf.model != m.name || mf.revision != m.revision {
                     continue;
                 }
                 if mf.validate().is_err() {
-                    continue; // a broken peer; ask the next one.
+                    continue;
                 }
-                self.store.save_manifest(&mf).map_err(|e| {
+                let mf = self.save_manifest_async(mf).await.map_err(|e| {
                     Error::other(format!(
                         "save manifest from peer {}: {}",
                         p.addr,
@@ -93,6 +98,9 @@ impl Daemon {
                 })?;
                 return Ok(Arc::new(mf));
             }
+        }
+        if let Some(e) = ctx.err() {
+            return Err(e.into());
         }
 
         if !self.is_wan_eligible() {

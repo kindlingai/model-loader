@@ -1,5 +1,5 @@
 //! Relay mode: serving ranges this node does not hold from the nodes it
-//! relays for. Port of `relay.go`.
+//! relays for.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +15,11 @@ use crate::server::{self, DoneFn, HEADER_PRIORITY, RelayResponse, RelayedHolder}
 use crate::transfer::{self, Ctx, Limiter};
 
 /// How long a relay reuses what a node it relays for said it holds, so a
-/// burst of askers costs that node one /segments.
+/// burst of askers costs that node one `/segments`.
 const RELAY_SEGMENTS_TTL: Duration = Duration::from_secs(5);
+
+/// Maximum cached entries retained in `Daemon::relayed`.
+const MAX_CACHED_RELAYED: usize = 512;
 
 /// What a node relayed for last said it holds.
 pub(super) struct CachedRelayed {
@@ -103,13 +106,25 @@ impl Daemon {
                             files: resp.files,
                         });
                     }
-                    lock(&d.relayed).insert(
-                        key,
-                        CachedRelayed {
-                            holder: h.clone(),
-                            at: Instant::now(),
-                        },
-                    );
+                    {
+                        let mut cache = lock(&d.relayed);
+                        cache.retain(|_, c| c.at.elapsed() < RELAY_SEGMENTS_TTL);
+                        if cache.len() >= MAX_CACHED_RELAYED
+                            && let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, c)| c.at)
+                                .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&oldest);
+                        }
+                        cache.insert(
+                            key,
+                            CachedRelayed {
+                                holder: h.clone(),
+                                at: Instant::now(),
+                            },
+                        );
+                    }
                     Ok(h)
                 }
             })
@@ -144,6 +159,9 @@ impl Daemon {
         let slot = Slot(Some(self.limit.clone()));
         let mut errs = Vec::new();
         for addr in addrs {
+            if let Some(e) = ctx.err() {
+                return Err(e.into());
+            }
             match self
                 .peers
                 .relay_blob(ctx, &addr, model, revision, path, &r.method, &r.headers)

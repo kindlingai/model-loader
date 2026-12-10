@@ -1,24 +1,23 @@
-//! Port of the Go package `internal/server`: the LAN-facing HTTP API every
-//! node exposes, root or peer alike: `/status`, `/manifest/{model}/{revision}`,
-//! `/segments/{model}/{revision}` and `/blob/{model}/{revision}/{path}`; and
-//! the local request API ([`new_local`]). See docs/protocol.md for the wire
-//! format. This file is the port of `server.go`; [`gohttp`] holds the parts
-//! of Go's `net/http` the handlers rely on, so they answer as Go's do.
+//! The LAN-facing HTTP API every node exposes (`/status`,
+//! `/manifest/{model}/{revision}`, `/segments/{model}/{revision}`, and
+//! `/blob/{model}/{revision}/{path}`) and the local request API
+//! ([`new_local`]). See docs/protocol.md for the wire format.
 
 mod blob;
-pub mod gohttp;
+pub mod http;
 mod local;
 mod pull;
 mod relay;
 mod segments;
-mod sniff;
+mod serve;
+
+/// Compatibility facade re-exporting [`http`] items.
+pub mod gohttp {
+    pub use super::http::*;
+}
 
 #[cfg(test)]
-mod gohttp_test;
-#[cfg(test)]
 mod local_test;
-#[cfg(test)]
-mod oracle_test;
 #[cfg(test)]
 mod server_test;
 #[cfg(test)]
@@ -30,9 +29,9 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
+use ::http::{Method, StatusCode};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -40,7 +39,7 @@ use crate::catalog::nullable;
 use crate::request::gotime;
 use crate::store::{FileManifest, Manifest, RevisionState, Store};
 
-pub use gohttp::{
+pub use http::{
     Body, ByteStream, DoneFn, Handler, OnDrop, Reply, Request, RequestBody, serve_request,
     serve_tcp, serve_unix,
 };
@@ -51,10 +50,10 @@ pub use pull::{
     HEADER_NO_PULL, HEADER_PRIORITY, HEADER_RANGE_XXH64, HEADER_SEGMENT_SHA256,
     HEADER_SEGMENT_TRUST, MAX_CLAIM_SEGMENTS, Puller, priority, with_priority,
 };
-pub use relay::{HEADER_RELAYED, RELAY_BUFFER, RelayResponse, RelayedHolder, Relayer};
+pub use relay::{HEADER_RELAYED, RelayResponse, RelayedHolder, Relayer};
 pub use segments::{BITS_PARAM, FileSegments, SegmentsResponse, held_ranges};
 
-use gohttp::Mux;
+use http::percent_decode_strict;
 
 /// One catalog entry's state as reported by /status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,17 +175,14 @@ pub struct DiskStatus {
     pub evictable_bytes: i64,
 }
 
-/// Says whether the node's catalog names a model revision (Go's
-/// `Cataloger`, which a `StatusProvider` may implement).
+/// Reports whether the node's catalog names a model revision.
 pub trait Cataloger {
     /// Whether the catalog names model@revision.
     fn cataloged(&self, model: &str, revision: &str) -> bool;
 }
 
-/// Told when a range starts being served (Go's `UseTracker`, which a
-/// `StatusProvider` may implement). The function it returns is called when
-/// serving ends. Eviction keeps a segment that is being served, and
-/// removes the least recently used first.
+/// Tracks ranges currently being served so eviction skips them and prefers
+/// least recently used segments.
 pub trait UseTracker {
     /// Marks `[start, end)` of fm in use until the returned function is
     /// called.
@@ -200,19 +196,16 @@ pub trait UseTracker {
     ) -> DoneFn;
 }
 
-/// Returns the state the node keeps in memory for a revision, so a blob
-/// request need not read the state file (Go's `StateSource`, which a
-/// `StatusProvider` may implement). The state in memory never holds a
-/// segment before its bytes and segment hash are on disk.
+/// Returns the in-memory revision state so blob and segment requests do not
+/// re-read the state file from disk. The state never marks a segment held
+/// before its bytes and segment hash are durable.
 pub trait StateSource {
     /// The revision's state.
     fn revision_state(&self, m: &Manifest) -> io::Result<Arc<RevisionState>>;
 }
 
-/// Supplies the current node-wide status. It is implemented by the daemon;
-/// the server depends only on this narrow trait so it never depends on the
-/// daemon. The `as_*` methods stand for Go's type assertions on the
-/// provider: return `Some(self)` for each optional trait implemented.
+/// Supplies node-wide status and optional capabilities implemented by the
+/// daemon without coupling `server` to `daemon`.
 pub trait StatusProvider: Send + Sync + 'static {
     /// The status GET /status reports.
     fn status(&self) -> StatusResponse;
@@ -233,36 +226,33 @@ pub trait StatusProvider: Send + Sync + 'static {
     }
 }
 
-/// Why a [`Puller`] or [`Relayer`] did not serve: Go's error values the
-/// server tells apart with `errors.Is`.
+/// Classifies why a [`Puller`] or [`Relayer`] could not serve a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// Go's `ErrNotPullable`.
+    /// The requested model or range is not pullable.
     NotPullable,
-    /// Go's `ErrNotRelayed`.
+    /// No relayed peer holds the requested range.
     NotRelayed,
-    /// An error wrapping `store.ErrCheckFailed`.
+    /// A consumer checksum did not match.
     CheckFailed,
-    /// Anything else.
+    /// Any other failure.
     Other,
 }
 
-/// An error from a [`Puller`] or [`Relayer`]: its kind, and its text as
-/// the server writes it in a response body.
+/// An error returned by a [`Puller`] or [`Relayer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     kind: ErrorKind,
     msg: String,
 }
 
-/// The text of [`Error::not_pullable`] (Go's `ErrNotPullable`).
+/// Error message for [`Error::not_pullable`].
 pub const ERR_NOT_PULLABLE: &str = "not available for pull-through";
-/// The text of [`Error::not_relayed`] (Go's `ErrNotRelayed`).
+/// Error message for [`Error::not_relayed`].
 pub const ERR_NOT_RELAYED: &str = "no node relayed for holds the range";
 
 impl Error {
-    /// An error of `kind` with text `msg`, as Go's `fmt.Errorf("...: %w")`
-    /// wrapping the error of that kind.
+    /// Creates an error with `kind` and `msg`.
     pub fn new(kind: ErrorKind, msg: impl Into<String>) -> Error {
         Error {
             kind,
@@ -270,42 +260,42 @@ impl Error {
         }
     }
 
-    /// An error that is none of the kinds the server tells apart.
+    /// Creates an [`ErrorKind::Other`] error.
     pub fn other(msg: impl Into<String>) -> Error {
         Error::new(ErrorKind::Other, msg)
     }
 
-    /// Go's `ErrNotPullable`: a Puller will not fetch that model or range.
+    /// A [`Puller`] will not fetch the requested model or range.
     pub fn not_pullable() -> Error {
         Error::new(ErrorKind::NotPullable, ERR_NOT_PULLABLE)
     }
 
-    /// Go's `ErrNotRelayed`: no node this one relays for holds the range.
+    /// No node this node relays for holds the requested range.
     pub fn not_relayed() -> Error {
         Error::new(ErrorKind::NotRelayed, ERR_NOT_RELAYED)
     }
 
-    /// A consumer checksum did not match (wraps `store.ErrCheckFailed`).
+    /// A consumer checksum did not match.
     pub fn check_failed(msg: impl Into<String>) -> Error {
         Error::new(ErrorKind::CheckFailed, msg)
     }
 
-    /// The error's kind.
+    /// Returns the error kind.
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
 
-    /// `errors.Is(err, ErrNotPullable)`.
+    /// Whether `self.kind() == ErrorKind::NotPullable`.
     pub fn is_not_pullable(&self) -> bool {
         self.kind == ErrorKind::NotPullable
     }
 
-    /// `errors.Is(err, ErrNotRelayed)`.
+    /// Whether `self.kind() == ErrorKind::NotRelayed`.
     pub fn is_not_relayed(&self) -> bool {
         self.kind == ErrorKind::NotRelayed
     }
 
-    /// `errors.Is(err, store.ErrCheckFailed)`.
+    /// Whether `self.kind() == ErrorKind::CheckFailed`.
     pub fn is_check_failed(&self) -> bool {
         self.kind == ErrorKind::CheckFailed
     }
@@ -329,47 +319,113 @@ pub struct Server {
     puller: Option<Arc<dyn Puller>>,
     /// `None` unless relay mode is on; see [`Server::set_relayer`].
     relay: Option<Arc<dyn Relayer>>,
-    mux: Mux<Route>,
 }
 
-#[derive(Clone, Copy)]
-enum Route {
-    Status,
-    Manifest,
-    Segments,
-    Blob,
+/// Validates a relative slash-separated path segment sequence: rejects empty
+/// strings, leading/trailing `/`, `\`, `\0`, empty segments, and `.` / `..`.
+pub(crate) fn valid_rel_path(s: &str) -> bool {
+    if s.is_empty() || s.starts_with('/') || s.ends_with('/') || s.contains(['\\', '\0']) {
+        return false;
+    }
+    s.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Validates a catalog model identifier: single safe path segment with no `/`.
+pub(crate) fn valid_model(s: &str) -> bool {
+    !s.contains('/') && valid_rel_path(s)
+}
+
+/// Validates a revision identifier (may contain `/` such as `refs/pr/1`).
+pub(crate) fn valid_revision(s: &str) -> bool {
+    valid_rel_path(s)
+}
+
+/// Splits a raw `/prefix/{model}/{revision}` remainder into exactly two
+/// percent-decoded segments.
+fn split_two_segments(rest: &str) -> Option<(String, String)> {
+    let (m, r) = rest.split_once('/')?;
+    if m.is_empty() || r.is_empty() || r.contains('/') {
+        return None;
+    }
+    let m = percent_decode_strict(m).ok()?;
+    let r = percent_decode_strict(r).ok()?;
+    Some((m, r))
+}
+
+/// Splits a raw `/blob/{model}/{revision}/{path...}` remainder into decoded
+/// `(model, revision, rel_path)`.
+fn split_blob_segments(rest: &str) -> Option<(String, String, String)> {
+    let mut parts = rest.splitn(3, '/');
+    let (m, r, p) = (parts.next()?, parts.next()?, parts.next()?);
+    if m.is_empty() || r.is_empty() || p.is_empty() {
+        return None;
+    }
+    let m = percent_decode_strict(m).ok()?;
+    let r = percent_decode_strict(r).ok()?;
+    let mut decoded_parts = Vec::new();
+    for seg in p.split('/') {
+        decoded_parts.push(percent_decode_strict(seg).ok()?);
+    }
+    Some((m, r, decoded_parts.join("/")))
 }
 
 impl Server {
-    /// A Server backed by `st` for file/manifest data and `status` for the
-    /// node-wide status it reports. Go's `New`.
+    /// Creates a [`Server`] backed by `st` and `status`.
     pub fn new(st: Store, status: Arc<dyn StatusProvider>) -> Server {
-        let mut mux = Mux::new();
-        mux.handle("GET /status", Route::Status);
-        mux.handle("GET /manifest/{model}/{revision}", Route::Manifest);
-        mux.handle("GET /segments/{model}/{revision}", Route::Segments);
-        mux.handle("GET /blob/{model}/{revision}/{path...}", Route::Blob);
-        mux.handle("HEAD /blob/{model}/{revision}/{path...}", Route::Blob);
         Server {
             store: st,
             status,
             puller: None,
             relay: None,
-            mux,
         }
     }
 
-    async fn handle(&self, req: Request) -> Reply {
-        self.mux
-            .dispatch(req, |route, r| async move {
-                match route {
-                    Route::Status => self.handle_status(),
-                    Route::Manifest => self.handle_manifest(&r).await,
-                    Route::Segments => self.handle_segments(&r).await,
-                    Route::Blob => self.handle_blob(&r).await,
+    async fn handle(&self, mut req: Request) -> Reply {
+        let path = req.uri.path().to_string();
+        let is_get = req.method == Method::GET || req.method == Method::HEAD;
+        if path == "/status" {
+            return if is_get {
+                self.handle_status()
+            } else {
+                Reply::method_not_allowed("GET, HEAD")
+            };
+        }
+        if let Some(rest) = path.strip_prefix("/manifest/") {
+            if let Some((model, revision)) = split_two_segments(rest) {
+                if !is_get {
+                    return Reply::method_not_allowed("GET, HEAD");
                 }
-            })
-            .await
+                req.set_path_values(vec![("model", model), ("revision", revision)]);
+                return self.handle_manifest(&req).await;
+            }
+            return Reply::not_found();
+        }
+        if let Some(rest) = path.strip_prefix("/segments/") {
+            if let Some((model, revision)) = split_two_segments(rest) {
+                if !is_get {
+                    return Reply::method_not_allowed("GET, HEAD");
+                }
+                req.set_path_values(vec![("model", model), ("revision", revision)]);
+                return self.handle_segments(&req).await;
+            }
+            return Reply::not_found();
+        }
+        if let Some(rest) = path.strip_prefix("/blob/") {
+            if let Some((model, revision, rel_path)) = split_blob_segments(rest) {
+                if !is_get {
+                    return Reply::method_not_allowed("GET, HEAD");
+                }
+                req.set_path_values(vec![
+                    ("model", model),
+                    ("revision", revision),
+                    ("path", rel_path),
+                ]);
+                return self.handle_blob(&req).await;
+            }
+            return Reply::not_found();
+        }
+        Reply::not_found()
     }
 
     fn handle_status(&self) -> Reply {
@@ -378,12 +434,21 @@ impl Server {
 
     async fn handle_manifest(&self, r: &Request) -> Reply {
         let (model, revision) = (r.path_value("model"), r.path_value("revision"));
+        if !valid_model(model) || !valid_revision(revision) {
+            return Reply::error("invalid model or revision", StatusCode::BAD_REQUEST);
+        }
         let mut m = self.load_manifest(model, revision).await.ok();
         if m.is_none()
             && let Some(p) = &self.puller
         {
             match p.manifest(&r.cancel, model, revision).await {
-                Ok(pm) => m = Some(pm),
+                Ok(pm) => {
+                    if pm.model == model && pm.revision == revision && pm.validate().is_ok() {
+                        m = Some(pm);
+                    } else {
+                        return Reply::error("invalid manifest", StatusCode::BAD_GATEWAY);
+                    }
+                }
                 Err(e) if e.is_not_pullable() => {}
                 Err(e) => return Reply::error(&e.to_string(), StatusCode::BAD_GATEWAY),
             }
@@ -394,11 +459,28 @@ impl Server {
         }
     }
 
-    /// The store's manifest for model@revision, read off the async threads.
+    /// Loads and validates the store's manifest for `model@revision` off the
+    /// async threads, rejecting invalid paths or mismatched manifest metadata.
     async fn load_manifest(&self, model: &str, revision: &str) -> io::Result<Manifest> {
+        if !valid_model(model) || !valid_revision(revision) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid model or revision",
+            ));
+        }
         let st = self.store.clone();
         let (model, revision) = (model.to_string(), revision.to_string());
-        blocking(move || st.load_manifest(&model, &revision)).await
+        blocking(move || {
+            let m = st.load_manifest(&model, &revision)?;
+            if m.model != model || m.revision != revision || m.validate().is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid manifest",
+                ));
+            }
+            Ok(m)
+        })
+        .await
     }
 
     /// The state of m's revision: the provider's, if it is a StateSource,

@@ -141,3 +141,17 @@ async fn token() {
     let (addr, _stop) = start(with_token(h, "")).await;
     assert_eq!(get(addr, "/requests").await.status, 200);
 }
+
+/// Overflowing multi-component `?wait=` durations return 400 rather than
+/// wrapping or panicking.
+#[tokio::test]
+async fn wait_duration_overflow_is_400() {
+    let (h, _rx) = local();
+    let (addr, _stop) = start(h).await;
+    let r = get(
+        addr,
+        "/requests/x?wait=9223372036854775808ns9223372036854775808ns",
+    )
+    .await;
+    assert_eq!(r.status, 400);
+}

@@ -1,5 +1,4 @@
-//! Pull-through: headers, the [`Puller`] a root fetches from its origin
-//! through, and request priority. Port of `pull.go`.
+//! Pull-through headers, the [`Puller`] trait, and task-local request priority.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -70,15 +69,13 @@ tokio::task_local! {
     static PRIORITY: i64;
 }
 
-/// Runs `f` marked with the priority `p` of the work it is for: Go's
-/// `WithPriority(ctx, p)`. [`priority`] returns `p` within `f`, in the
-/// same task.
+/// Runs `f` with task-local request priority `p`; [`priority`] returns `p`
+/// within `f`.
 pub async fn with_priority<F: Future>(p: i64, f: F) -> F::Output {
     PRIORITY.scope(p, f).await
 }
 
-/// The priority the running work was marked with by [`with_priority`],
-/// or 0: Go's `Priority(ctx)`.
+/// Returns the priority set by [`with_priority`] for the current task, or 0.
 pub fn priority() -> i64 {
     PRIORITY.try_with(|p| *p).unwrap_or(0)
 }

@@ -1,5 +1,4 @@
-//! Logging where a root's pull-through transfers spend their time. Port of
-//! `pullstats.go`.
+//! Periodic logging of pull-through transfer stage timings.
 
 use std::time::Duration;
 
@@ -15,10 +14,8 @@ use crate::transfer::StatsSnapshot;
 pub(super) const PULL_STATS_EVERY: Duration = Duration::from_secs(60);
 
 impl Daemon {
-    /// Logs, every period until `cancel` ends, what the pull-through
-    /// transfers did in it: how many, how fast, and per transfer how long
-    /// each stage took (kindlingai/model-loader#49). A stage much slower
-    /// than read is what holds the slots.
+    /// Logs, every `period` until `cancel` ends, pull-through throughput and
+    /// per-stage averages so bottlenecks holding transfer slots are visible.
     pub(super) async fn log_pull_stats(&self, cancel: CancellationToken, period: Duration) {
         let mut t = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         t.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -62,7 +59,7 @@ pub(super) fn format_pull_stats(s: &StatsSnapshot, period: Duration) -> String {
     )
 }
 
-/// Go's `Duration.Round(time.Millisecond)`: halves away from zero.
+/// Rounds `d` to the nearest millisecond, halves away from zero.
 fn round_ms(d: Duration) -> Duration {
     let ns = d.as_nanos();
     let r = ns % 1_000_000;
@@ -71,7 +68,7 @@ fn round_ms(d: Duration) -> Duration {
     Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
 }
 
-/// Go's `time.Duration.String`.
+/// Formats a duration compactly (e.g. `1m2.5s`, `15ms`, `0s`).
 pub(super) fn go_duration(d: Duration) -> String {
     let ns = d.as_nanos();
     if ns == 0 {

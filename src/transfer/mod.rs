@@ -1,19 +1,16 @@
-//! Port of the Go package `internal/transfer`.
-//!
 //! Drives resumable, segment-verified downloads from whichever source (a
 //! LAN peer or a WAN [`crate::source::Source`]) currently has a given byte
 //! range, falling back to the next candidate source when one doesn't have
 //! it yet rather than failing the whole file.
 //!
-//! One submodule per Go file: `fetch` (`FetchFile` and the per-segment
-//! engine), `whole` (the in-order whole-file hash and its reorder buffer),
-//! `peerclient` (the client of another node's LAN API), `limit` (transfer
-//! slots by priority), `rate` (byte-rate caps), `stats`, and `usertimeout`
-//! (`TCP_USER_TIMEOUT` on peer connections). Go's `context.Context` is
-//! [`Ctx`] here: a cancellation token, a deadline, and the request marks
-//! Go keeps as context values.
+//! Submodules: `fetch` (the per-segment download engine), `finish` (run I/O,
+//! whole-file verification, and consumer checksums), `whole` (in-order
+//! whole-file hash and its reorder buffer), `peerclient` (client of another
+//! node's LAN API), `limit` (priority-ordered transfer slots), `rate`
+//! (byte-rate caps), `stats`, and `usertimeout` (`TCP_USER_TIMEOUT` on Linux).
 
 mod fetch;
+mod finish;
 mod limit;
 mod peerclient;
 mod rate;
@@ -39,43 +36,44 @@ mod usertimeout_linux_test;
 mod whole_test;
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub use fetch::{
-    Claims, Fetched, Fetcher, Options, OrderFn, PeerFetcher, WanFetcher, apply_checks, fetch_file,
-    finish_file, pending_checks,
-};
+pub use fetch::{Claims, Fetched, Fetcher, Options, OrderFn, PeerFetcher, WanFetcher, fetch_file};
+pub use finish::{apply_checks, finish_file, pending_checks};
 pub use limit::Limiter;
 pub use peerclient::{PeerClient, escape_path};
 pub use rate::{Rate, limit_reader};
 pub use stats::{Stats, StatsSnapshot};
 pub use whole::Reorder;
 
-/// Go's `ErrRangeUnavailable` text: the source doesn't have the requested
-/// byte range ready yet (an HTTP 416, or the model/revision not found at
-/// all, a 404).
+/// Locks `m`, recovering the inner value if a thread panicked while holding it.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Error message when a source doesn't have the requested byte range ready
+/// yet (an HTTP 416, or the model/revision not found at all, a 404).
 pub const ERR_RANGE_UNAVAILABLE: &str = "transfer: range unavailable at source";
 
-/// Go's `ErrNoSegments` text: a peer predates GET /segments, so what it
-/// holds is unknown.
+/// Error message when a peer does not support `GET /segments`.
 pub const ERR_NO_SEGMENTS: &str = "peer does not report segments";
 
-/// What an [`Error`] is, for Go's `errors.Is`. An error joined from several
-/// is each kind any of them is.
+/// Classifies a transfer [`Error`]. An error joined from several carries the
+/// union of their kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// Go's `ErrRangeUnavailable`: try the next source, it is not fatal.
+    /// Source does not have the requested range yet; try the next source.
     RangeUnavailable,
-    /// Go's `ErrNoSegments`.
+    /// Peer does not support `GET /segments`.
     NoSegments,
-    /// Go's `store.ErrCheckFailed`: a consumer checksum did not match.
+    /// A consumer checksum did not match.
     CheckFailed,
-    /// Go's `context.Canceled`.
+    /// Context was cancelled.
     Canceled,
-    /// Go's `context.DeadlineExceeded`.
+    /// Context deadline expired.
     DeadlineExceeded,
 }
 
@@ -91,8 +89,7 @@ impl ErrorKind {
     }
 }
 
-/// An error from this package. Its text follows the Go implementation's;
-/// [`Error::is`] stands in for `errors.Is` on the sentinels it wraps.
+/// An error from this module; [`Error::is`] tests whether it carries a given [`ErrorKind`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     msg: String,
@@ -116,29 +113,27 @@ impl Error {
         }
     }
 
-    /// Go's `ErrRangeUnavailable` itself.
+    /// Constructs a [`ErrorKind::RangeUnavailable`] error.
     pub fn range_unavailable() -> Error {
         Error::new(ErrorKind::RangeUnavailable, ERR_RANGE_UNAVAILABLE)
     }
 
-    /// Go's `ErrNoSegments` itself.
+    /// Constructs a [`ErrorKind::NoSegments`] error.
     pub fn no_segments() -> Error {
         Error::new(ErrorKind::NoSegments, ERR_NO_SEGMENTS)
     }
 
-    /// Go's `errors.Is(err, <the sentinel of kind>)`.
+    /// Returns whether this error carries `kind`.
     pub fn is(&self, kind: ErrorKind) -> bool {
         self.kinds & kind.bit() != 0
     }
 
-    /// Whether this is a cancellation or a deadline (Go's
-    /// `context.Canceled` or `context.DeadlineExceeded`).
+    /// Whether this error is a cancellation or deadline expiration.
     pub fn is_context(&self) -> bool {
         self.is(ErrorKind::Canceled) || self.is(ErrorKind::DeadlineExceeded)
     }
 
-    /// Go's `fmt.Errorf("<prefix>: %w", err)`: the same kinds, the text
-    /// prefixed.
+    /// Prefixes the error message while preserving its kinds.
     pub fn wrap(self, prefix: impl fmt::Display) -> Error {
         Error {
             msg: format!("{prefix}: {}", self.msg),
@@ -146,8 +141,7 @@ impl Error {
         }
     }
 
-    /// Go's `errors.Join`: `None` for no errors, else one error with each
-    /// text on its own line and every kind of each.
+    /// Joins errors into one, placing each message on its own line and unioning their kinds.
     pub fn join(errs: impl IntoIterator<Item = Error>) -> Option<Error> {
         let mut out: Option<Error> = None;
         for e in errs {
@@ -159,7 +153,7 @@ impl Error {
         out
     }
 
-    /// Go's `errors.Join(self, other)`.
+    /// Joins `self` and `other`.
     pub(crate) fn and(self, other: Error) -> Error {
         Error {
             msg: format!("{}\n{}", self.msg, other.msg),
@@ -167,7 +161,7 @@ impl Error {
         }
     }
 
-    /// Joins two optional errors (Go's `errors.Join(a, b)`).
+    /// Joins two optional errors.
     pub(crate) fn join2(a: Option<Error>, b: Option<Error>) -> Option<Error> {
         Error::join(a.into_iter().chain(b))
     }
@@ -210,9 +204,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// What Go passes as a `context.Context` here: a cancellation token, an
-/// optional deadline, and the marks Go keeps as context values, which a
-/// [`PeerClient`] turns into request headers. Clones share the token.
+/// Request context carrying a cancellation token, an optional deadline, and
+/// per-request flags that [`PeerClient`] forwards as HTTP headers. Clones
+/// share the cancellation token.
 #[derive(Clone, Debug, Default)]
 pub struct Ctx {
     /// Cancelled when the work is to stop.
@@ -232,28 +226,27 @@ impl Ctx {
         }
     }
 
-    /// Go's `WithRelayed`: requests made with it say they come from a relay
-    /// (see `server.HeaderRelayed`), so the node asked answers from what it
-    /// holds itself.
+    /// Marks requests made with this context as coming from a relay
+    /// (`X-Relayed`), so the peer answers only from what it holds itself.
     pub fn with_relayed(mut self) -> Ctx {
         self.relayed = true;
         self
     }
 
-    /// Go's `WithNoPull`: blob requests made with it ask the node to serve
-    /// only what it holds (see `server.HeaderNoPull`).
+    /// Marks blob requests made with this context to ask the peer to serve
+    /// only what it holds (`X-No-Pull`).
     pub fn with_no_pull(mut self) -> Ctx {
         self.no_pull = true;
         self
     }
 
-    /// Go's `server.WithPriority`: the priority of the work it is for.
+    /// Sets the scheduling priority for this context.
     pub fn with_priority(mut self, p: i64) -> Ctx {
         self.priority = p;
         self
     }
 
-    /// Go's `server.Priority`: the priority this was marked with, or 0.
+    /// Returns the scheduling priority, or 0 if unset.
     pub fn priority(&self) -> i64 {
         self.priority
     }
@@ -268,7 +261,7 @@ impl Ctx {
         self.no_pull
     }
 
-    /// Go's `context.WithoutCancel`: the same marks, never cancelled.
+    /// Returns a copy with the same flags that is detached from cancellation and deadline.
     pub fn without_cancel(&self) -> Ctx {
         Ctx {
             cancel: CancellationToken::new(),
@@ -277,8 +270,7 @@ impl Ctx {
         }
     }
 
-    /// Go's `context.WithCancel`: a child cancelled with this one, or on
-    /// its own.
+    /// Returns a child context cancelled whenever `self` or the child is cancelled.
     pub fn child(&self) -> Ctx {
         Ctx {
             cancel: self.cancel.child_token(),
@@ -286,8 +278,8 @@ impl Ctx {
         }
     }
 
-    /// Go's `context.WithTimeout`: a child that also ends `d` from now.
-    /// Dropping the guard ends the child, as Go's `cancel()` does.
+    /// Returns a child context that also cancels after `d`. Dropping the guard
+    /// cancels the child and aborts its timer.
     pub fn with_timeout(&self, d: std::time::Duration) -> (Ctx, CancelOnDrop) {
         let at = Instant::now() + d;
         let deadline = Some(self.deadline.map_or(at, |p| p.min(at)));
@@ -307,7 +299,7 @@ impl Ctx {
         (child, CancelOnDrop { token, timer })
     }
 
-    /// Go's `ctx.Err()`: `None` while the context runs, else why it ended.
+    /// Returns `None` while the context is active, or the reason it ended.
     pub fn err(&self) -> Option<Error> {
         if !self.cancel.is_cancelled() {
             return None;

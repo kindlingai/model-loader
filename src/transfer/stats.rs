@@ -1,5 +1,4 @@
 //! Where segment transfers spend their time, and the per-segment hasher.
-//! Port of `stats.go`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -9,9 +8,8 @@ use sha2::{Digest, Sha256};
 
 use crate::store::{FileManifest, SHA256_SIZE};
 
-/// Adds up where segment transfers spend their time, so an operator can
-/// see which stage holds a slot (kindlingai/model-loader#49). Its default
-/// is ready to use, and it is safe for concurrent use.
+/// Accumulates per-stage durations for segment transfers so operators can see
+/// which stage holds a transfer slot. Safe for concurrent use.
 #[derive(Debug, Default)]
 pub struct Stats {
     pub(crate) transfers: AtomicI64,

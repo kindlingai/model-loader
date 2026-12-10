@@ -530,7 +530,7 @@ async fn budget_leaves_files_in_use() {
     let f = DiskFleet::new("spark-a").await;
     let d = f.node(20 * SEG, Selection::default());
     let (_mf, fm) = f.old_file("a1.bin");
-    let done = d.writing("old", "r1", &fm);
+    let done = d.writing_async("old", "r1", &fm).await;
     let r = d.make_room(&ctx(), vec![need("x", 10 * SEG)]).await;
     assert!(r.is_err(), "makeRoom fit by evicting a file being written");
     let got = f.held("old", "a1.bin");
@@ -697,4 +697,60 @@ async fn budget_before_wan_resume() {
     );
     let n = origin.bytes.load(Ordering::SeqCst) - served;
     assert_eq!(n, 0, "resumed download fetched {n} bytes again");
+}
+
+/// When a second `make_room` joins an existing chunk reservation adding extra
+/// segments and then fails over budget, dropping its `Room` must decrement
+/// those per-segment refcounts so phantom disk charges do not leak.
+#[tokio::test(flavor = "multi_thread")]
+async fn make_room_rejected_merge_does_not_leak_segment_refcount() {
+    let _c = with_chunk(10 * SEG); // put all segments in one chunk
+    let w = pattern(4 * SEGU, b'm');
+    let (_dir, st) = temp_store();
+    let mf = Arc::new(seed_files(&st, "glm", SEG, &[("w.bin", &w)]));
+    // Remove the materialized file and clear all held segments so there are no
+    // unheld blocks on disk for reclaim_locked to free.
+    std::fs::remove_file(st.file_path("glm", "r1", "w.bin")).expect("remove w.bin");
+    let rs = Arc::new(crate::store::RevisionState::new(&mf));
+    for i in 0..4 {
+        rs.drop_segment(&mf.files[0], i);
+    }
+    st.save_state(&rs).expect("save state");
+    let bs = st.block_size();
+    let seg_bytes = super::reserve::round_up(SEG, bs);
+    // Budget fits 1 segment, not 2.
+    let mut c = config(
+        "n1",
+        &["peer"],
+        &st,
+        vec![],
+        Selection::default(),
+        static_peers(&[]),
+    );
+    c.disk_budget = seg_bytes;
+    let d = Daemon::new(c);
+    let rs = d.rev_state(&mf).expect("rev_state");
+    let ctx = Ctx::default();
+
+    // First reservation reserves segment 0 only -> fits.
+    let needs1 = super::disk::segment_needs(&mf, &rs, 0, &[true, false, false, false], bs);
+    let room1 = d.make_room(&ctx, needs1).await.expect("first room fits");
+    let (_, need_after_1) = d.measure_locked().expect("measure");
+    assert_eq!(need_after_1, seg_bytes);
+
+    // Second reservation merges into the same chunk adding segment 1 -> exceeds budget.
+    let needs2 = super::disk::segment_needs(&mf, &rs, 0, &[false, true, false, false], bs);
+    assert!(
+        d.make_room(&ctx, needs2).await.is_err(),
+        "second room must be rejected over budget"
+    );
+    let (_, need_after_reject) = d.measure_locked().expect("measure");
+    assert_eq!(
+        need_after_reject, seg_bytes,
+        "rejected merge leaked segment 1 into ChunkNeed: got {need_after_reject}, want {seg_bytes}"
+    );
+
+    drop(room1);
+    let (_, need_after_drop) = d.measure_locked().expect("measure");
+    assert_eq!(need_after_drop, 0);
 }

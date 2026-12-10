@@ -1,5 +1,4 @@
-//! The client of another model-loader node's LAN-facing HTTP API. Port of
-//! `peerclient.go`.
+//! The client for another model-loader node's LAN-facing HTTP API.
 
 use std::future::Future;
 use std::io;
@@ -25,8 +24,8 @@ use crate::server::{
 };
 use crate::store::{Manifest, RangeCheck, format_checks};
 
-/// Go's `url.PathEscape`: everything but unreserved characters and
-/// `$&+:=@` is escaped.
+/// RFC 3986 path-segment escaping: everything except unreserved characters
+/// and `$&+:=@` is percent-encoded.
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -39,7 +38,7 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'=')
     .remove(b'@');
 
-/// Go's `url.PathEscape`.
+/// Percent-encodes a single URI path segment.
 pub(crate) fn path_escape(s: &str) -> String {
     utf8_percent_encode(s, PATH_SEGMENT).to_string()
 }
@@ -52,10 +51,12 @@ pub fn escape_path(p: &str) -> String {
 
 /// Bounds a peer's /segments (and /status) answer. A peer holding one
 /// rank's expert halves of a release in 64 KiB segments answers in about
-/// 2 MB of bitmaps, or, older than `server.BitsParam`, about a million runs
-/// (14 MB); a revision with ten thousand files of a hundred runs each fits
-/// too.
+/// 2 MB of bitmaps, or, without bitmaps, about a million runs (14 MB); a
+/// revision with ten thousand files of a hundred runs each fits too.
 pub(crate) const MAX_SEGMENTS_BODY: usize = 256 << 20;
+
+/// Bounds a peer's /manifest answer.
+pub(crate) const MAX_MANIFEST_BODY: usize = 64 << 20;
 
 /// Talks to another model-loader node's LAN-facing HTTP API. Cheap to
 /// clone: clones share connections.
@@ -105,8 +106,11 @@ impl PeerClient {
     ) -> Result<Manifest, Error> {
         let req = mark_relayed(
             ctx,
-            self.client
-                .get(format!("http://{addr}/manifest/{model}/{revision}")),
+            self.client.get(format!(
+                "http://{addr}/manifest/{}/{}",
+                path_escape(model),
+                path_escape(revision)
+            )),
         );
         let resp = send(ctx, req)
             .await
@@ -120,7 +124,7 @@ impl PeerClient {
                 status_text(resp.status())
             )));
         }
-        decode(ctx, resp, None)
+        decode(ctx, resp, Some(MAX_MANIFEST_BODY))
             .await
             .map_err(|e| e.wrap(format!("peer {addr}: decode manifest")))
     }
@@ -179,7 +183,9 @@ impl PeerClient {
         checks: &[RangeCheck],
     ) -> Result<Fetched, Error> {
         let url = format!(
-            "http://{addr}/blob/{model}/{revision}/{}",
+            "http://{addr}/blob/{}/{}/{}",
+            path_escape(model),
+            path_escape(revision),
             escape_path(path)
         );
         let mut req = self.client.get(url);
@@ -221,7 +227,7 @@ impl PeerClient {
                 Err(Error::range_unavailable())
             }
             StatusCode::UNPROCESSABLE_ENTITY => {
-                let msg = read_message(resp).await;
+                let msg = read_message(ctx, resp).await;
                 Err(Error::new(
                     ErrorKind::CheckFailed,
                     format!("peer {addr}: blob {path}: {}", msg.trim()),
@@ -231,7 +237,7 @@ impl PeerClient {
                 // Say why: a root that fetched the range from its origin
                 // says what went wrong there (a checksum mismatch, an
                 // origin error).
-                let msg = read_message(resp).await;
+                let msg = read_message(ctx, resp).await;
                 let m = msg.trim();
                 if m.is_empty() {
                     Err(Error::other(format!(
@@ -271,7 +277,9 @@ impl PeerClient {
             Method::GET
         };
         let u = format!(
-            "http://{addr}/blob/{model}/{revision}/{}",
+            "http://{addr}/blob/{}/{}/{}",
+            path_escape(model),
+            path_escape(revision),
             escape_path(path)
         );
         let mut req = self.client.request(method, u);
@@ -291,14 +299,14 @@ impl PeerClient {
                 Err(Error::range_unavailable())
             }
             StatusCode::UNPROCESSABLE_ENTITY => {
-                let msg = read_message(resp).await;
+                let msg = read_message(ctx, resp).await;
                 Err(Error::new(
                     ErrorKind::CheckFailed,
                     format!("peer {addr}: blob {path}: {}", msg.trim()),
                 ))
             }
             code => {
-                let msg = read_message(resp).await;
+                let msg = read_message(ctx, resp).await;
                 Err(Error::other(format!(
                     "peer {addr}: blob {path}: {}: {}",
                     status_text(code),
@@ -313,9 +321,9 @@ impl PeerClient {
 /// their peer is gone. A peer pod deleted mid-copy drops packets to its
 /// address with no reset: without this, a read waiting on it lasts until
 /// keepalive gives up, minutes, and a request sent on a pooled connection
-/// to it until the kernel stops retransmitting, a quarter of an hour
-/// (#58). A peer that is there but slow to answer (a root pulling the
-/// range from its origin first) still acks, so it is waited for.
+/// to it until the kernel stops retransmitting, a quarter of an hour. A
+/// peer that is there but slow to answer (a root pulling the range from
+/// its origin first) still acks, so it is waited for.
 pub(crate) fn peer_client() -> reqwest::Client {
     let b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -338,7 +346,7 @@ fn mark_relayed(ctx: &Ctx, req: reqwest::RequestBuilder) -> reqwest::RequestBuil
     }
 }
 
-/// Go's `resp.Status`: "404 Not Found".
+/// Formats an HTTP status code and reason phrase (e.g. `"404 Not Found"`).
 fn status_text(code: StatusCode) -> String {
     match code.canonical_reason() {
         Some(r) => format!("{} {r}", code.as_str()),
@@ -346,7 +354,7 @@ fn status_text(code: StatusCode) -> String {
     }
 }
 
-/// Go's `Header.Get`: the first value, "" if none.
+/// Returns the first value of header `name`, or `""` if absent.
 fn header(h: &HeaderMap, name: &str) -> String {
     h.get(name)
         .and_then(|v| v.to_str().ok())
@@ -367,8 +375,7 @@ async fn send(ctx: &Ctx, req: reqwest::RequestBuilder) -> Result<reqwest::Respon
     }
 }
 
-/// A reqwest error with its causes, as Go's `url.Error` reads without the
-/// method and URL.
+/// Joins a reqwest error with its source chain.
 fn reqwest_text(e: &reqwest::Error) -> String {
     let mut s = e.to_string();
     let mut src = std::error::Error::source(e);
@@ -406,8 +413,7 @@ async fn read_body(
     }
 }
 
-/// Go's `json.NewDecoder(io.LimitReader(body, limit)).Decode`: the first
-/// JSON value of at most `limit` bytes of the body.
+/// Decodes the first JSON value from at most `limit` bytes of the body.
 async fn decode<T: DeserializeOwned>(
     ctx: &Ctx,
     resp: reqwest::Response,
@@ -422,11 +428,15 @@ async fn decode<T: DeserializeOwned>(
     }
 }
 
-/// At most 512 bytes of an error answer's body, as text.
-async fn read_message(mut resp: reqwest::Response) -> String {
+/// Reads at most 512 bytes of an error response body as text, stopping if `ctx` ends.
+async fn read_message(ctx: &Ctx, mut resp: reqwest::Response) -> String {
     let mut out = Vec::new();
     while out.len() < 512 {
-        match resp.chunk().await {
+        let next = tokio::select! {
+            c = resp.chunk() => c,
+            _ = ctx.done() => break,
+        };
+        match next {
             Ok(Some(c)) => out.extend_from_slice(&c[..c.len().min(512 - out.len())]),
             _ => break,
         }

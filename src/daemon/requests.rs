@@ -1,5 +1,5 @@
-//! Named local requests: a request is part of what the node wants, like
-//! an entry in its selection file. Port of `requests.go`.
+//! Named local requests: each request contributes its pieces to what the
+//! node wants alongside the selection file.
 //!
 //! Every reconcile adds the pieces of every request to the selection's. So
 //! a replaced request fetches only what the node does not hold yet, and the
@@ -145,7 +145,7 @@ impl Daemon {
         self.change.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// Go's `PutRequest` (server.Requests).
+    /// Creates or replaces a named local request under `pin_mu`.
     pub fn put_request(&self, mut r: Request) -> Result<RequestStatus, request::Error> {
         let Some(reqs) = &self.requests else {
             return Err(request::Error::Other(
@@ -164,14 +164,14 @@ impl Daemon {
         Ok(self.request_status_of(saved))
     }
 
-    /// Go's `RequestStatus` (server.Requests).
+    /// Returns the status of a named local request, if present.
     pub fn request_status(&self, name: &str) -> Option<RequestStatus> {
         let r = self.requests.as_ref()?.get(name)?;
         Some(self.request_status_of(r))
     }
 
-    /// Go's `WaitRequest` (server.Requests): returns once the request is
-    /// ready or invalid, or `cancel` ends, with its status then.
+    /// Waits until `name` becomes ready or invalid, or `cancel` ends, returning
+    /// its latest status.
     pub async fn wait_request(
         &self,
         cancel: &CancellationToken,
@@ -207,7 +207,7 @@ impl Daemon {
             .flatten()
     }
 
-    /// Go's `DeleteRequest` (server.Requests).
+    /// Deletes a named local request and evicts its cached resolved need.
     pub fn delete_request(&self, name: &str) -> Result<bool, request::Error> {
         let Some(reqs) = &self.requests else {
             return Ok(false);
@@ -217,14 +217,14 @@ impl Daemon {
             reqs.delete(name)
         };
         if res == Ok(true) {
+            lock(&self.needs).remove(name);
             self.kick();
             self.notify();
         }
         res
     }
 
-    /// Go's `CatalogModels` (server.Requests): every catalog entry, in
-    /// catalog order.
+    /// Lists every catalog entry in catalog order.
     pub fn catalog_models(&self) -> Vec<CatalogModel> {
         self.catalog()
             .models
@@ -241,7 +241,7 @@ impl Daemon {
             .collect()
     }
 
-    /// Go's `ListRequests` (server.Requests).
+    /// Returns the status of every active local request.
     pub fn list_requests(&self) -> Vec<RequestStatus> {
         let Some(reqs) = &self.requests else {
             return Vec::new();

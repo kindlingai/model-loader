@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
-use super::gohttp::{Handler, serve_request, serve_tcp};
+use super::http::{Handler, serve_request, serve_tcp};
 use super::{StatusProvider, StatusResponse};
 use crate::store::{
     DEFAULT_SEGMENT_SIZE, FileManifest, HashInput, Manifest, Store, set_chunk_size,
@@ -104,8 +104,6 @@ pub(crate) struct Resp {
     pub headers: Vec<(String, String)>,
     /// The body, de-chunked.
     pub body: Vec<u8>,
-    /// Whether the body was chunked.
-    pub chunked: bool,
 }
 
 impl Resp {
@@ -194,7 +192,6 @@ pub(crate) fn parse(raw: &[u8]) -> Resp {
         status,
         headers,
         body,
-        chunked,
     }
 }
 
@@ -205,9 +202,9 @@ pub(crate) async fn record(
     method: &str,
     target: &str,
     headers: &[(&str, &str)],
-) -> (u16, http::HeaderMap, Vec<u8>) {
+) -> (u16, ::http::HeaderMap, Vec<u8>) {
     use http_body_util::BodyExt;
-    let mut b = http::Request::builder().method(method).uri(target);
+    let mut b = ::http::Request::builder().method(method).uri(target);
     for (k, v) in headers {
         b = b.header(*k, *v);
     }

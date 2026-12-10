@@ -97,6 +97,12 @@ impl Error {
         }
     }
 
+    /// An error with text `msg`, for a [`Discoverer`] implemented outside
+    /// this module (Go's interface takes any `error`).
+    pub fn other(msg: impl Into<String>) -> Error {
+        Error::new(msg.into())
+    }
+
     /// Whether the call ended because its cancellation token fired (Go `context.Canceled`).
     pub fn is_canceled(&self) -> bool {
         self.canceled

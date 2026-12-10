@@ -507,6 +507,36 @@ async fn test_new_client_http2() {
     }
 }
 
+// Origins are trusted through the system roots, as Go's default
+// Transport does: SSL_CERT_FILE adds a private CA (review M2).
+// testdata/test-ca.pem signed test-leaf.der (localhost, 127.0.0.1).
+#[tokio::test]
+async fn system_roots_trust_ssl_cert_file() {
+    use tokio_rustls::rustls;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let leaf = include_bytes!("testdata/test-leaf.der").to_vec();
+    let key = include_bytes!("testdata/test-leaf.key.der").to_vec();
+    let cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+        )
+        .expect("cert");
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let srv = serve_on(Arc::new(|_r: Req| respond(200, "ok")), Some(tls)).await;
+    let ca = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/source/testdata/test-ca.pem"
+    );
+    // SAFETY: nextest runs this test in a process of its own.
+    unsafe { std::env::set_var("SSL_CERT_FILE", ca) };
+    let client = client_builder(false).build().expect("client");
+    let got = client.get(&srv.url).send().await;
+    let got = got.map(|r| r.status()).map_err(|e| format!("{e:?}"));
+    assert_eq!(got, Ok(reqwest::StatusCode::OK), "the CA in SSL_CERT_FILE");
+}
+
 // Beyond the Go tests.
 
 #[tokio::test]

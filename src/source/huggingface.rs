@@ -20,6 +20,9 @@ use crate::catalog::Model;
 use crate::catalog::gofmt::quote;
 use crate::catalog::nullable;
 
+/// Maximum redirect hops followed by [`HuggingfaceSource::passthrough`].
+const MAX_PASSTHROUGH_REDIRECTS: usize = 5;
+
 pub(super) struct HuggingfaceSource {
     t: Arc<Transport>,
     /// Normalized Hub base URL without trailing slash (default `https://huggingface.co`).
@@ -106,22 +109,89 @@ impl HuggingfaceSource {
         })
     }
 
+    /// Whether `url` matches the configured Hub endpoint's scheme, host, and port
+    /// (rejecting scheme downgrades and cross-host or cross-port redirects).
+    fn is_hub_url(&self, url: &Url) -> bool {
+        url.scheme() == self.hub_scheme
+            && url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&self.hub_host))
+            && url.port_or_known_default() == self.hub_port
+    }
+
     /// Builds request headers for `url`, attaching `Authorization: Bearer` only
     /// when `url` matches the configured Hub endpoint's scheme, host, and port
     /// (never on an HTTPS-to-HTTP scheme downgrade or cross-host CDN redirect).
     fn headers(&self, url: &Url) -> HeaderMap {
         let mut h = HeaderMap::new();
         if !self.token.is_empty()
-            && url.scheme() == self.hub_scheme
-            && url
-                .host_str()
-                .is_some_and(|host| host.eq_ignore_ascii_case(&self.hub_host))
-            && url.port_or_known_default() == self.hub_port
+            && self.is_hub_url(url)
             && let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", self.token))
         {
             h.insert(AUTHORIZATION, v);
         }
         h
+    }
+
+    // shortcut: not paced by -origin-rate, wrap the body in the origin Rate if uncataloged traffic grows.
+    /// Asks the Hub for (a range of) a file of a repo the catalog does not
+    /// name, with the asker's token, and returns its answer. Nothing is stored.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn passthrough(
+        &self,
+        cancel: &CancellationToken,
+        method: &Method,
+        repo: &str,
+        rev: &str,
+        path: &str,
+        auth: Option<HeaderValue>,
+        range: Option<HeaderValue>,
+    ) -> Result<reqwest::Response, Error> {
+        let hub = join_url_path(
+            &format!("{}/{repo}/resolve/{}", self.hub_base, path_escape(rev)),
+            path,
+        );
+        let mut url = parse_url(&hub)?;
+        for hops in 0..=MAX_PASSTHROUGH_REDIRECTS {
+            let mut headers = HeaderMap::new();
+            if let Some(r) = &range {
+                headers.insert(RANGE, r.clone());
+            }
+            if let Some(a) = &auth
+                && self.is_hub_url(&url)
+            {
+                headers.insert(AUTHORIZATION, a.clone());
+            }
+            let resp = self
+                .t
+                .send(cancel, method.clone(), &url, headers, false)
+                .await
+                .map_err(|e| {
+                    Error::new(
+                        e.kind(),
+                        format!("huggingface source: {method} {hub}: {}", e.cause()),
+                    )
+                })?;
+            let status = resp.status();
+            if !status.is_redirection() {
+                return Ok(resp);
+            }
+            if hops == MAX_PASSTHROUGH_REDIRECTS {
+                break;
+            }
+            url = resp
+                .headers()
+                .get(LOCATION)
+                .ok_or_else(|| "http: no Location header in response".to_string())
+                .and_then(|v| v.to_str().map_err(|e| e.to_string()))
+                .and_then(|v| url.join(v).map_err(|e| format!("parse {}: {e}", quote(v))))
+                .map_err(|e| {
+                    Error::other(format!("huggingface source: {method} {hub}: {status}: {e}"))
+                })?;
+        }
+        Err(Error::other(format!(
+            "huggingface source: {method} {hub}: too many redirects"
+        )))
     }
 
     async fn get_json<T: DeserializeOwned>(

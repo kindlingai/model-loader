@@ -230,20 +230,32 @@ pub(super) struct Victim {
 }
 
 impl Victim {
+    /// v without its runs: a clone that allocates nothing.
+    fn clone_head(&self) -> Victim {
+        Victim {
+            mf: self.mf.clone(),
+            rs: self.rs.clone(),
+            runs: Vec::new(),
+            ..*self
+        }
+    }
+
     pub(super) fn fm(&self) -> &FileManifest {
         &self.mf.files[self.fi]
     }
 
     /// Keeps the segments of v keep reports true for, and their bytes: v
     /// itself if it keeps every one.
-    pub(super) fn filter(&self, keep: impl Fn(usize) -> bool) -> Victim {
+    pub(super) fn filter(self, keep: impl Fn(usize) -> bool) -> Victim {
         let every = self.runs.iter().all(|r| (r[0]..r[1]).all(&keep));
         if every {
-            return self.clone();
+            return self;
         }
-        let mut out = self.clone();
-        out.runs = Vec::with_capacity(self.runs.len());
-        out.bytes = 0;
+        let mut out = Victim {
+            runs: Vec::with_capacity(self.runs.len()),
+            bytes: 0,
+            ..self.clone_head()
+        };
         for r in &self.runs {
             for i in r[0]..r[1] {
                 if keep(i) {
@@ -669,11 +681,11 @@ impl Daemon {
                 };
                 let keeps = self.fleet_keeps(&answers);
                 let mut kept = Vec::with_capacity(mine.len());
-                let mut path: Option<&str> = None;
+                let mut file: Option<usize> = None;
                 let mut keep: Box<dyn Fn(usize) -> bool> = Box::new(|_| false);
-                for v in &mine {
-                    if path != Some(v.fm().path.as_str()) {
-                        path = Some(v.fm().path.as_str());
+                for v in mine {
+                    if file != Some(v.fi) {
+                        file = Some(v.fi); // mine holds one manifest
                         keep = holds(&keeps, &v.fm().path); // once a file
                     }
                     let v = v.filter(&keep);
@@ -800,7 +812,8 @@ impl Daemon {
                 }
                 let fm = v.fm();
                 let unlock = v.rs.lock_file(&fm.path);
-                let v = v.rs.view(fm, |fs| v.filter(|i| !fs.trust_of(i).is_empty()));
+                let v =
+                    v.rs.view(fm, |fs| v.clone().filter(|i| !fs.trust_of(i).is_empty()));
                 if !v.runs.is_empty() {
                     v.rs.evict_segments(fm, &v.runs);
                     let last =
@@ -1103,14 +1116,16 @@ pub(super) fn held_chunks(
     let fm = &mf.files[fi];
     rs.view(fm, |fs| {
         let mut out = Vec::new();
+        let mut runs = Vec::new(); // reused: each victim gets a copy its own size
         for c in 0..fm.num_chunks() {
             let (first, end) = fm.chunk_bounds(c);
+            runs.clear();
             let mut v = Victim {
                 mf: mf.clone(),
                 rs: rs.clone(),
                 fi,
                 chunk: c,
-                runs: Vec::new(),
+                runs,
                 bytes: 0,
                 used: fs.last_used(c),
             };
@@ -1119,7 +1134,9 @@ pub(super) fn held_chunks(
                     v.add(i);
                 }
             }
-            if !v.runs.is_empty() {
+            runs = std::mem::take(&mut v.runs);
+            if !runs.is_empty() {
+                v.runs = runs.clone();
                 out.push(v);
             }
         }
@@ -1136,11 +1153,12 @@ fn holders(
 }
 
 /// Whether one of hs holds segment i of the file at path.
-pub(super) fn holds(hs: &[&SegmentsResponse], path: &str) -> Box<dyn Fn(usize) -> bool> {
-    let files: Vec<server::FileSegments> = hs
-        .iter()
-        .filter_map(|a| a.files.get(path).cloned())
-        .collect();
+pub(super) fn holds<'a>(
+    hs: &[&'a SegmentsResponse],
+    path: &str,
+) -> Box<dyn Fn(usize) -> bool + 'a> {
+    let files: Vec<&'a server::FileSegments> =
+        hs.iter().filter_map(|a| a.files.get(path)).collect();
     Box::new(move |i| files.iter().any(|fs| fs.has(i as i64)))
 }
 

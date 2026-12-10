@@ -907,3 +907,71 @@ pub(super) async fn counting_wan_server(files: &[(&str, &[u8])]) -> (TestServer,
 pub(super) fn get_count(counts: &Counts, name: &str) -> i32 {
     lock(counts).get(name).copied().unwrap_or(0)
 }
+
+/// Go's `holdOnly`: drops every segment of the file at path from st's
+/// state except those in held, as if st had fetched only those.
+pub(super) fn hold_only(st: &Store, m: &Manifest, path: &str, held: &[usize]) {
+    let rs = st.load_state(m).expect("state");
+    let fm = m.find(path).expect("file").clone();
+    let mut fs = rs.file_state(&fm);
+    fs.complete = false;
+    for (i, d) in fs.segments_done.iter_mut().enumerate() {
+        *d = held.contains(&i);
+    }
+    rs.set_file_state(fs);
+    st.save_state(&rs).expect("save state");
+}
+
+/// Go's `fleetNode`: serves st and records which segments it served, how
+/// many blob requests it got, and the most blob requests in flight at once
+/// across every node sharing `inflight`.
+pub(super) struct FleetNode {
+    pub(super) ts: TestServer,
+    pub(super) blobs: Arc<AtomicI32>,
+    pub(super) served: Arc<Mutex<Vec<String>>>,
+}
+
+impl FleetNode {
+    /// Go's `newFleetNode`.
+    pub(super) async fn new(
+        st: &Store,
+        id: &str,
+        inflight: &Arc<AtomicI32>,
+        peak: &Arc<AtomicI32>,
+    ) -> FleetNode {
+        let roles: &[&str] = if id == "nas" { &["root"] } else { &["peer"] };
+        let srv = store_server(st, id, roles);
+        let blobs = Arc::new(AtomicI32::new(0));
+        let served: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (b, s, inf, pk) = (
+            blobs.clone(),
+            served.clone(),
+            inflight.clone(),
+            peak.clone(),
+        );
+        let ts = serve(handler(move |req| {
+            let (b, s, inf, pk, srv) = (b.clone(), s.clone(), inf.clone(), pk.clone(), srv.clone());
+            Box::pin(async move {
+                if req.uri.path().starts_with("/blob/") {
+                    b.fetch_add(1, Ordering::SeqCst);
+                    let now = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    pk.fetch_max(now, Ordering::SeqCst);
+                    // Hold each transfer briefly, so parallel ones overlap.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    lock(&s).push(req.header("Range"));
+                    let r = srv.serve_http(req).await;
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                    return r;
+                }
+                srv.serve_http(req).await
+            })
+        }))
+        .await;
+        FleetNode { ts, blobs, served }
+    }
+
+    /// host:port.
+    pub(super) fn addr(&self) -> &str {
+        &self.ts.addr
+    }
+}

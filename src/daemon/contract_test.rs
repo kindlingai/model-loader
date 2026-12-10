@@ -17,7 +17,10 @@ use crate::store::Store;
 
 /// Go's `fakeHub`: a Hugging Face Hub with one commit per repo. Its tree
 /// and files answer only at the commit, so a fetch by branch or tag fails.
-async fn fake_hub(commit: &str, repos: Vec<(&str, BTreeMap<String, Vec<u8>>)>) -> TestServer {
+pub(super) async fn fake_hub(
+    commit: &str,
+    repos: Vec<(&str, BTreeMap<String, Vec<u8>>)>,
+) -> TestServer {
     let commit = commit.to_string();
     let repos: Vec<(String, BTreeMap<String, Vec<u8>>)> =
         repos.into_iter().map(|(r, f)| (r.to_string(), f)).collect();
@@ -74,7 +77,7 @@ async fn fake_hub(commit: &str, repos: Vec<(&str, BTreeMap<String, Vec<u8>>)>) -
     .await
 }
 
-fn hf_model(name: &str, revision: &str, repo: &str) -> Model {
+pub(super) fn hf_model(name: &str, revision: &str, repo: &str) -> Model {
     Model {
         name: name.into(),
         revision: revision.into(),

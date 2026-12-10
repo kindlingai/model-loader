@@ -25,6 +25,8 @@ mod disk_test;
 #[cfg(test)]
 mod fleet_test;
 #[cfg(test)]
+mod hf_test;
+#[cfg(test)]
 mod partial_test;
 #[cfg(test)]
 mod pull_test;

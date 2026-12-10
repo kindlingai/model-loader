@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use super::{Error, Server};
+use super::{Error, RelayResponse, Request, Server};
 use crate::store::{Manifest, RangeCheck};
 
 /// On a blob request, carries a consumer's checksums for ranges inside
@@ -57,6 +57,19 @@ pub trait Puller: Send + Sync + 'static {
         end: i64,
         checks: &'a [RangeCheck],
     ) -> BoxFuture<'a, Result<(), Error>>;
+
+    /// Streams a file of a Hugging Face repo the catalog does not name from
+    /// the Hub, with the asker's Authorization and Range. Stores nothing.
+    fn passthrough<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+        _repo: &'a str,
+        _rev: &'a str,
+        _path: &'a str,
+        _req: &'a Request,
+    ) -> BoxFuture<'a, Result<RelayResponse, Error>> {
+        Box::pin(async { Err(Error::not_pullable()) })
+    }
 }
 
 /// On a blob request, the priority of the request it serves on the asking

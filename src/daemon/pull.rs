@@ -6,7 +6,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
+use http::header::{AUTHORIZATION, RANGE};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -788,6 +790,42 @@ impl server::Puller for Daemon {
                 Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                 Err(e) => Err(server::Error::other(e.to_string())),
             }
+        })
+    }
+
+    fn passthrough<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+        repo: &'a str,
+        rev: &'a str,
+        path: &'a str,
+        req: &'a server::Request,
+    ) -> BoxFuture<'a, Result<server::RelayResponse, server::Error>> {
+        Box::pin(async move {
+            let resp = self
+                .sources
+                .hf_passthrough(
+                    cancel,
+                    &req.method,
+                    repo,
+                    rev,
+                    path,
+                    req.headers.get(AUTHORIZATION).cloned(),
+                    req.headers.get(RANGE).cloned(),
+                )
+                .await
+                .map_err(|e| Error::other(e.to_string()).to_server())?;
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = resp
+                .bytes_stream()
+                .map(|c| c.map_err(std::io::Error::other))
+                .boxed();
+            Ok(server::RelayResponse {
+                status,
+                headers,
+                body,
+            })
         })
     }
 }

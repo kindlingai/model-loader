@@ -4,6 +4,7 @@
 //! ([`new_local`]). See docs/protocol.md for the wire format.
 
 mod blob;
+mod hf;
 pub mod http;
 mod local;
 mod pull;
@@ -371,6 +372,31 @@ fn split_blob_segments(rest: &str) -> Option<(String, String, String)> {
     Some((m, r, decoded_parts.join("/")))
 }
 
+/// Splits a raw `/hf/{owner}/{repo}/resolve/{rev}/{path...}` remainder into
+/// percent-decoded `(owner, repo, rev, rel_path)`.
+fn split_hf_resolve_segments(rest: &str) -> Option<(String, String, String, String)> {
+    let mut parts = rest.splitn(5, '/');
+    let (owner, repo, resolve, rev, p) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    if resolve != "resolve" || owner.is_empty() || repo.is_empty() || rev.is_empty() || p.is_empty()
+    {
+        return None;
+    }
+    let owner = percent_decode_strict(owner).ok()?;
+    let repo = percent_decode_strict(repo).ok()?;
+    let rev = percent_decode_strict(rev).ok()?;
+    let mut decoded_parts = Vec::new();
+    for seg in p.split('/') {
+        decoded_parts.push(percent_decode_strict(seg).ok()?);
+    }
+    Some((owner, repo, rev, decoded_parts.join("/")))
+}
+
 impl Server {
     /// Creates a [`Server`] backed by `st` and `status`.
     pub fn new(st: Store, status: Arc<dyn StatusProvider>) -> Server {
@@ -423,6 +449,21 @@ impl Server {
                     ("path", rel_path),
                 ]);
                 return self.handle_blob(&req).await;
+            }
+            return Reply::not_found();
+        }
+        if let Some(rest) = path.strip_prefix("/hf/") {
+            if let Some((owner, repo, rev, rel_path)) = split_hf_resolve_segments(rest) {
+                if !is_get {
+                    return Reply::method_not_allowed("GET, HEAD");
+                }
+                req.set_path_values(vec![
+                    ("owner", owner),
+                    ("repo", repo),
+                    ("rev", rev),
+                    ("path", rel_path),
+                ]);
+                return self.handle_hf_resolve(&req).await;
             }
             return Reply::not_found();
         }

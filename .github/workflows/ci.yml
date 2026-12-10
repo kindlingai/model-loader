@@ -16,6 +16,7 @@ env:
   CARGO_INCREMENTAL: 0
   NEXTEST_VERSION: 0.9.152
   NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+  NEXTEST_MACOS_SHA256: 2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76
 
 jobs:
   build:
@@ -63,6 +64,10 @@ jobs:
           [ "$(uname -m)" = "arm64" ]
           rustup toolchain install
           rustc --version
+          curl -LsSf -o /tmp/nextest.tgz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-universal-apple-darwin.tar.gz"
+          echo "${NEXTEST_MACOS_SHA256}  /tmp/nextest.tgz" | shasum -a 256 -c -
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin"
+          tar zxf /tmp/nextest.tgz -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
@@ -70,7 +75,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: test
-        run: cargo test --locked
+        run: cargo nextest run --locked
 
       - name: build release binary
         run: |

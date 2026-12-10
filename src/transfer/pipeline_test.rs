@@ -1,6 +1,6 @@
 //! Port of `pipeline_test.go` and `pipeline_linux_test.go`.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -164,24 +164,45 @@ fn segment_hasher() {
 
 /// Fetches a file of `n` segments of `size` bytes through `slots` pull
 /// slots from a source whose transfer takes `took`, onto a store whose
-/// sync takes `took`, and returns the bytes a second it got.
-async fn throughput(n: usize, size: i64, slots: usize, took: Duration) -> f64 {
+/// sync takes `took`, and returns `(got, ideal)` in bytes a second.
+///
+/// `ideal` is derived from the actual transfer and sync sleep durations
+/// delivered by the OS rather than nominal `took`, so host timer coalescing
+/// does not skew the pipelining ratio.
+async fn throughput(n: usize, size: i64, slots: usize, took: Duration) -> (f64, f64) {
     let (_d, st) = temp_store();
     let content = vec![b't'; n * size as usize];
     let fm = build_manifest_file("w.bin", &content, size);
     let m = manifest(vec![fm.clone()]);
-    hook_sync(move |_| {
-        std::thread::sleep(took);
-        Ok(())
+    let sync_ns = Arc::new(AtomicU64::new(0));
+    hook_sync({
+        let sync_ns = Arc::clone(&sync_ns);
+        move |_| {
+            let t = Instant::now();
+            std::thread::sleep(took);
+            sync_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            Ok(())
+        }
     });
+    let transfer_ns = Arc::new(AtomicU64::new(0));
     let c = content.clone();
-    let src = fetcher_func(move |_ctx, _path, offset, length| {
-        let b = c[offset as usize..(offset + length) as usize].to_vec();
-        Box::pin(async move {
-            tokio::time::sleep(took).await; // the transfer itself takes as long as a sync
-            Ok(Fetched::new(body(b)))
-        })
+    let src = fetcher_func({
+        let transfer_ns = Arc::clone(&transfer_ns);
+        move |_ctx, _path, offset, length| {
+            let b = c[offset as usize..(offset + length) as usize].to_vec();
+            let transfer_ns = Arc::clone(&transfer_ns);
+            Box::pin(async move {
+                let t = Instant::now();
+                tokio::time::sleep(took).await; // the transfer itself takes as long as a sync
+                transfer_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                Ok(Fetched::new(body(b)))
+            })
+        }
     });
+    let rs = Arc::new(RevisionState::new(&m));
+    // Seed initial state before timing so save_soon coalesces mid-pipeline
+    // saves instead of stalling flush slots on the first segment's fsync.
+    st.save_state(&rs).expect("save state");
     let start = Instant::now();
     let opts = Options {
         limit: Some(Arc::new(Limiter::new(slots))),
@@ -191,11 +212,15 @@ async fn throughput(n: usize, size: i64, slots: usize, took: Duration) -> f64 {
         save_soon: true,
         ..Options::default()
     };
-    let rs = Arc::new(RevisionState::new(&m));
     fetch(&st, &fm, &rs, vec![src], opts)
         .await
         .expect("FetchFile");
-    content.len() as f64 / start.elapsed().as_secs_f64()
+    let elapsed = start.elapsed().as_secs_f64();
+    let transfer = Duration::from_nanos(transfer_ns.load(Ordering::Relaxed)).as_secs_f64();
+    let sync = Duration::from_nanos(sync_ns.load(Ordering::Relaxed)).as_secs_f64();
+    let bottleneck = transfer.max(sync) / slots as f64;
+    let bytes = content.len() as f64;
+    (bytes / elapsed, bytes / bottleneck)
 }
 
 // With a sync as slow as the transfer, holding a slot across it halves
@@ -205,8 +230,7 @@ async fn throughput(n: usize, size: i64, slots: usize, took: Duration) -> f64 {
 async fn fetch_file_slow_sync_throughput() {
     let _s = setup();
     let took = Duration::from_millis(100);
-    let got = throughput(16, 10, 2, took).await;
-    let ideal = (2 * 10) as f64 / took.as_secs_f64(); // two slots, a segment per took each
+    let (got, ideal) = throughput(16, 10, 2, took).await;
     assert!(
         got >= 0.75 * ideal,
         "{got:.0} B/s with a sync as slow as the transfer, want at least 75% of {ideal:.0} B/s"

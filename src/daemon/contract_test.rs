@@ -11,8 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::Daemon;
 use super::testutil::*;
 use crate::catalog::{FileRanges, Model, Pieces, Selection, Source, SourceType};
-use crate::server::gohttp::Reply;
-use crate::server::{STATE_PARTIAL, STATE_READY};
+use crate::server::{Reply, STATE_PARTIAL, STATE_READY};
 use crate::source;
 use crate::store::Store;
 

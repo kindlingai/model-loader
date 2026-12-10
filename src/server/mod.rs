@@ -11,11 +11,6 @@ mod relay;
 mod segments;
 mod serve;
 
-/// Compatibility facade re-exporting [`http`] items.
-pub mod gohttp {
-    pub use super::http::*;
-}
-
 #[cfg(test)]
 mod local_test;
 #[cfg(test)]

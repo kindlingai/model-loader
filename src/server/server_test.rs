@@ -491,3 +491,21 @@ async fn empty_file_suffix_range_is_416() {
     assert_eq!(bad.status, 416);
     assert_eq!(bad.header("Content-Range"), "bytes */0");
 }
+
+/// A revision whose state could not be saved serves nothing.
+#[tokio::test]
+async fn blob_unsaved_state_is_503() {
+    let _c = with_chunk(1);
+    let d = tmp();
+    let (st, m) = setup_store(d.path());
+    let rs = st.load_state(&m).unwrap();
+    let path = st.state_path("m", "r1");
+    let _ = std::fs::remove_file(&path);
+    std::fs::create_dir(&path).unwrap();
+    assert!(st.save_state(&rs).is_err());
+
+    let (addr, _stop) = start(Arc::new(Server::new(st, fake()))).await;
+    let r = get(addr, "/blob/m/r1/a.txt").await;
+    assert_eq!(r.status, 503);
+    assert_eq!(r.text(), "state could not be saved\n");
+}

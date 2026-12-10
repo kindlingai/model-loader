@@ -9,8 +9,7 @@ use tokio_util::sync::CancellationToken;
 use super::testutil::*;
 use super::{Daemon, lock};
 use crate::discovery::{self, Discoverer, Peer};
-use crate::server::gohttp::Reply;
-use crate::server::{self, ModelStatus, STATE_READY, StatusResponse};
+use crate::server::{self, Handler, ModelStatus, Reply, STATE_READY, StatusResponse};
 
 fn bg() -> CancellationToken {
     CancellationToken::new()
@@ -146,7 +145,7 @@ async fn daemon_prefers_older_ready_peer_over_root() {
 
     let (_od, old_store) = temp_store();
     seed_files(&old_store, "glm", 10, &files);
-    let old_srv: Arc<dyn server::gohttp::Handler> = Arc::new(server::Server::new(
+    let old_srv: Arc<dyn Handler> = Arc::new(server::Server::new(
         old_store.clone(),
         Arc::new(FakeStatus(StatusResponse {
             node_id: "old".into(),

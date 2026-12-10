@@ -186,6 +186,9 @@ async fn throughput(n: usize, size: i64, slots: usize, took: Duration) -> f64 {
     let opts = Options {
         limit: Some(Arc::new(Limiter::new(slots))),
         flush: Some(Arc::new(Limiter::new(slots))),
+        // Coalesce per-segment state saves so this measures data-sync
+        // pipelining rather than back-to-back metadata fsync latency.
+        save_soon: true,
         ..Options::default()
     };
     let rs = Arc::new(RevisionState::new(&m));
@@ -201,7 +204,7 @@ async fn throughput(n: usize, size: i64, slots: usize, took: Duration) -> f64 {
 #[tokio::test]
 async fn fetch_file_slow_sync_throughput() {
     let _s = setup();
-    let took = Duration::from_millis(40);
+    let took = Duration::from_millis(100);
     let got = throughput(16, 10, 2, took).await;
     let ideal = (2 * 10) as f64 / took.as_secs_f64(); // two slots, a segment per took each
     assert!(

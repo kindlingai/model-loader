@@ -23,8 +23,7 @@ use crate::catalog::{
     ByteRange, Catalog, FileRanges, Model, Pieces, Selection, Source, SourceType,
 };
 use crate::discovery::{self, Discoverer, Peer};
-use crate::server::gohttp::{Handler, Reply, Request, serve_request};
-use crate::server::{self, StatusProvider, StatusResponse};
+use crate::server::{self, Handler, Reply, Request, StatusProvider, StatusResponse, serve_request};
 use crate::source;
 use crate::store::{FileManifest, HashInput, Manifest, RevisionState, Store};
 

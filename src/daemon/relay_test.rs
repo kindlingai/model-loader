@@ -10,8 +10,7 @@ use super::Daemon;
 use super::testutil::*;
 use crate::catalog::Selection;
 use crate::discovery::{Link, Peer};
-use crate::server::gohttp::Handler;
-use crate::server::{HEADER_RANGE_XXH64, HEADER_RELAYED, STATE_READY};
+use crate::server::{HEADER_RANGE_XXH64, HEADER_RELAYED, Handler, Reply, STATE_READY};
 use crate::store::{Manifest, RevisionState, Store, TRUST_ORIGIN};
 
 fn bg() -> CancellationToken {
@@ -333,12 +332,12 @@ async fn relay_passes_check_failure() {
     let _c = chunk1();
     let s = serve(handler(|req| {
         let r = if !req.header(HEADER_RANGE_XXH64).is_empty() {
-            crate::server::gohttp::Reply::error(
+            Reply::error(
                 "range offset 0 length 10: check failed",
                 http::StatusCode::UNPROCESSABLE_ENTITY,
             )
         } else {
-            crate::server::gohttp::Reply::not_found()
+            Reply::not_found()
         };
         Box::pin(async move { r })
     }))

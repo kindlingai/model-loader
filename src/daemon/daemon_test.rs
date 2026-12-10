@@ -8,8 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::testutil::*;
 use super::{Daemon, lock};
-use crate::server::gohttp::Reply;
-use crate::server::{STATE_DOWNLOADING, STATE_ERROR, STATE_PENDING, STATE_READY};
+use crate::server::{Reply, Request, STATE_DOWNLOADING, STATE_ERROR, STATE_PENDING, STATE_READY};
 use crate::store::{DEFAULT_SEGMENT_SIZE, Manifest, RevisionState};
 
 /// Go's `newWANTestServer`: serves one file `a.bin` as a plain HTTP
@@ -209,7 +208,7 @@ async fn daemon_reloads_selection_file() {
     let _c = chunk1();
     let (_dir, st) = temp_store();
     let sel_dir = temp_dir();
-    let sel_path = sel_dir.path().join("node.yaml");
+    let sel_path = sel_dir.path().join("node.toml");
     let mut cfg = config(
         "peer-1",
         &["peer"],
@@ -231,10 +230,10 @@ async fn daemon_reloads_selection_file() {
     let write = |body: &str| std::fs::write(&sel_path, body).expect("write selection");
 
     reconcile(0).await; // missing file: empty selection, not an error.
-    write("wanted: [demo]\n");
+    write("wanted = [\"demo\"]\n");
     reconcile(1).await;
 
-    write("wanted: [\n");
+    write("wanted = [\n");
     assert!(
         d.reconcile(&bg()).await.is_err(),
         "Reconcile with a malformed selection: want an error"
@@ -245,7 +244,7 @@ async fn daemon_reloads_selection_file() {
         "malformed selection should keep the last good one"
     );
 
-    write("wanted: []\n");
+    write("wanted = []\n");
     reconcile(0).await; // deselected models drop out of /status.
 }
 
@@ -304,7 +303,7 @@ async fn daemon_already_complete_skips_transfer() {
 pub(super) async fn new_range_wan_server(
     content: &[u8],
     digest: &str,
-    serve_nth: impl Fn(usize, &crate::server::gohttp::Request) -> Reply + Send + Sync + 'static,
+    serve_nth: impl Fn(usize, &Request) -> Reply + Send + Sync + 'static,
 ) -> (TestServer, Arc<Mutex<Vec<String>>>) {
     let manifest = serde_json::json!({"files": [
         {"path": "a.bin", "size": content.len(), "sha256": digest}

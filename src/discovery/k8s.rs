@@ -1,9 +1,11 @@
-//! Port of `k8s.go`: peers from a headless Service's DNS name.
+//! Kubernetes headless Service DNS peer discovery.
 
 use std::io;
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use hickory_resolver::TokioResolver;
 #[cfg(test)]
@@ -11,31 +13,43 @@ use hickory_resolver::config::ResolveHosts;
 use hickory_resolver::config::{LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::system_conf::read_system_conf;
-
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{BoxFuture, Discoverer, Error, Peer, join_host_port};
 
-/// The host lookup K8sDns uses, as a trait so tests can substitute a fake without a real DNS
-/// server (Go `hostLookuper`).
+/// Abstraction over DNS host resolution for [`K8sDns`] testability.
 pub(super) trait HostLookuper: Send + Sync {
-    /// The addresses `host` resolves to, as IP strings.
+    /// Resolves `host` to IP address strings.
     fn lookup_host<'a>(&'a self, host: &'a str) -> BoxFuture<'a, io::Result<Vec<String>>>;
 }
 
-/// The system resolver (Go `net.DefaultResolver` with the pure-Go resolver): a DNS client
-/// configured from /etc/resolv.conf. Not getaddrinfo, as musl's returns at most 48 addresses.
+struct CachedResolver {
+    resolv_mtime: Option<SystemTime>,
+    resolver: Arc<TokioResolver>,
+}
+
+/// Pure-Rust DNS resolver configured from `/etc/resolv.conf`.
+///
+/// Uses `hickory-resolver` instead of `getaddrinfo` (musl caps responses at 48
+/// addresses), caches the resolver instance, disables internal DNS caching so
+/// pod IP changes are observed immediately, and runs blocking `/etc/resolv.conf`
+/// reads on Tokio's blocking pool.
 pub(super) struct SystemResolver {
-    /// Fixed config for tests; None reads /etc/resolv.conf on every lookup.
+    /// Fixed config for tests; `None` reads `/etc/resolv.conf` with mtime tracking.
     config: Option<(ResolverConfig, ResolverOpts)>,
+    cached: Mutex<Option<CachedResolver>>,
 }
 
 impl SystemResolver {
     fn new() -> SystemResolver {
-        SystemResolver { config: None }
+        SystemResolver {
+            config: None,
+            cached: Mutex::new(None),
+        }
     }
 
-    /// A resolver that queries only `addr` (UDP, then TCP on truncation), skipping /etc/hosts.
+    /// Creates a resolver querying only `addr` (UDP with TCP fallback), skipping `/etc/hosts`.
     #[cfg(test)]
     pub(super) fn with_nameserver(addr: SocketAddr) -> SystemResolver {
         let mut ns = NameServerConfig::udp_and_tcp(addr.ip());
@@ -46,49 +60,84 @@ impl SystemResolver {
         opts.use_hosts_file = ResolveHosts::Never;
         SystemResolver {
             config: Some((ResolverConfig::from_name_servers(vec![ns]), opts)),
+            cached: Mutex::new(None),
         }
     }
 
-    /// A fresh resolver per lookup: no cache between discovery rounds, and resolv.conf changes
-    /// are picked up, as with Go.
-    fn resolver(&self) -> io::Result<TokioResolver> {
-        let (config, mut opts) = match &self.config {
-            Some(c) => c.clone(),
-            // Go falls back to localhost when resolv.conf is missing or names no server.
-            None => read_system_conf().unwrap_or_else(|_| {
+    fn build_resolver(config: ResolverConfig, mut opts: ResolverOpts) -> io::Result<TokioResolver> {
+        opts.edns0 = true;
+        opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        // Disable internal caching so every discovery round sees fresh pod IPs.
+        opts.cache_size = 0;
+        TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+            .with_options(opts)
+            .build()
+            .map_err(io::Error::other)
+    }
+
+    async fn resolver(&self) -> io::Result<Arc<TokioResolver>> {
+        let mut guard = self.cached.lock().await;
+        if let Some((config, opts)) = &self.config {
+            if let Some(c) = guard.as_ref() {
+                return Ok(Arc::clone(&c.resolver));
+            }
+            let r = Arc::new(Self::build_resolver(config.clone(), opts.clone())?);
+            *guard = Some(CachedResolver {
+                resolv_mtime: None,
+                resolver: Arc::clone(&r),
+            });
+            return Ok(r);
+        }
+
+        let prev_mtime = guard.as_ref().and_then(|c| c.resolv_mtime);
+        let have_cached = guard.is_some();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let mtime = std::fs::metadata("/etc/resolv.conf")
+                .and_then(|m| m.modified())
+                .ok();
+            if have_cached && mtime == prev_mtime {
+                return (mtime, None);
+            }
+            let conf = read_system_conf().unwrap_or_else(|_| {
                 let ns = [Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
                     .map(NameServerConfig::udp_and_tcp);
                 (
                     ResolverConfig::from_name_servers(ns.into()),
                     ResolverOpts::default(),
                 )
-            }),
-        };
-        // Go always sends EDNS0 and asks for A and AAAA.
-        opts.edns0 = true;
-        opts.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-        TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
-            .with_options(opts)
-            .build()
-            .map_err(io::Error::other)
+            });
+            (mtime, Some(conf))
+        })
+        .await
+        .map_err(io::Error::other)?;
+
+        match loaded {
+            (_, None) => Ok(Arc::clone(
+                &guard.as_ref().expect("cached resolver").resolver,
+            )),
+            (mtime, Some((config, opts))) => {
+                let r = Arc::new(Self::build_resolver(config, opts)?);
+                *guard = Some(CachedResolver {
+                    resolv_mtime: mtime,
+                    resolver: Arc::clone(&r),
+                });
+                Ok(r)
+            }
+        }
     }
 }
 
 impl HostLookuper for SystemResolver {
     fn lookup_host<'a>(&'a self, host: &'a str) -> BoxFuture<'a, io::Result<Vec<String>>> {
         Box::pin(async move {
-            let ips = self
-                .resolver()?
-                .lookup_ip(host)
-                .await
-                .map_err(io::Error::other)?;
+            let resolver = self.resolver().await?;
+            let ips = resolver.lookup_ip(host).await.map_err(io::Error::other)?;
             Ok(ips.iter().map(|ip| ip.to_string()).collect())
         })
     }
 }
 
-/// Discovers peers via a headless Service: Kubernetes answers an A/AAAA query for a headless
-/// Service's DNS name with every ready pod's IP directly, with no extra API server calls needed.
+/// Discovers peers via A/AAAA lookups against a Kubernetes headless Service DNS name.
 pub struct K8sDns {
     resolver: Box<dyn HostLookuper>,
     service: String,
@@ -96,8 +145,7 @@ pub struct K8sDns {
 }
 
 impl K8sDns {
-    /// A discoverer for a headless Service's DNS name (e.g.
-    /// "model-loader-headless.default.svc.cluster.local"), combining each resolved IP with port.
+    /// Creates a discoverer resolving `service` and pairing each IP with `port`.
     pub fn new(service: impl Into<String>, port: i64) -> K8sDns {
         K8sDns::with_resolver(Box::new(SystemResolver::new()), service, port)
     }

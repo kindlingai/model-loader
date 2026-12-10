@@ -1,4 +1,4 @@
-//! Go `source_test.go`, against local hyper servers in place of `httptest`.
+//! Source unit tests against local hyper HTTP/TLS servers.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -321,7 +321,12 @@ async fn test_huggingface_source_token_stays_on_hub() {
     }))
     .await;
 
-    let reg = Registry::with_transport(rewrite_transport(&srv.url), "hf_secret");
+    let reg = Registry::with_transport_and_endpoint(
+        rewrite_transport(&srv.url),
+        "hf_secret",
+        crate::env::DEFAULT_HF_ENDPOINT,
+    )
+    .expect("registry");
     let m = model(SourceType::HuggingFace, "org/gated", "", "rev");
     let src = reg.for_model(&m).expect("for");
     let cancel = CancellationToken::new();
@@ -507,10 +512,9 @@ async fn test_new_client_http2() {
     }
 }
 
-// Origins are trusted through the system roots, as Go's default
-// Transport does: SSL_CERT_FILE adds a private CA,
-// as a mirror or proxy behind a company CA needs.
-// testdata/test-ca.pem signed test-leaf.der (localhost, 127.0.0.1).
+// Origins are trusted through the system roots, including a custom CA passed
+// via SSL_CERT_FILE. Runs the probe in an isolated subprocess so process env is
+// never mutated under multi-threaded `cargo test`.
 #[tokio::test]
 async fn system_roots_trust_ssl_cert_file() {
     use tokio_rustls::rustls;
@@ -530,12 +534,243 @@ async fn system_roots_trust_ssl_cert_file() {
         env!("CARGO_MANIFEST_DIR"),
         "/src/source/testdata/test-ca.pem"
     );
-    // SAFETY: nextest runs this test in a process of its own.
-    unsafe { std::env::set_var("SSL_CERT_FILE", ca) };
+    let exe = std::env::current_exe().expect("current_exe");
+    let url = srv.url.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("source::source_test::ssl_cert_file_subprocess_probe")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env("SSL_CERT_FILE", ca)
+            .env("MODEL_LOADER_TEST_TLS_URL", url)
+            .output()
+    })
+    .await
+    .expect("join")
+    .expect("spawn subprocess");
+    assert!(
+        out.status.success(),
+        "SSL_CERT_FILE subprocess failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "invoked in an isolated subprocess by system_roots_trust_ssl_cert_file"]
+async fn ssl_cert_file_subprocess_probe() {
+    let url = crate::env::test_tls_url().expect("MODEL_LOADER_TEST_TLS_URL must be set");
     let client = client_builder(false).build().expect("client");
-    let got = client.get(&srv.url).send().await;
+    let got = client.get(&url).send().await;
     let got = got.map(|r| r.status()).map_err(|e| format!("{e:?}"));
     assert_eq!(got, Ok(reqwest::StatusCode::OK), "the CA in SSL_CERT_FILE");
+}
+
+// Redirecting from https://huggingface.co to http://huggingface.co (scheme
+// downgrade) must never attach HF_TOKEN on the plaintext request.
+#[tokio::test]
+async fn huggingface_does_not_send_token_on_scheme_downgrade() {
+    let seen_auth = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sa = seen_auth.clone();
+    let srv = serve(Arc::new(move |r: Req| {
+        sa.lock()
+            .expect("lock")
+            .push((r.uri().path().to_string(), header(&r, "Authorization")));
+        match r.uri().path() {
+            "/org/gated/resolve/rev/w.bin" => redirect("http://huggingface.co/plain/w.bin"),
+            "/plain/w.bin" => respond(200, "plain"),
+            _ => not_found(),
+        }
+    }))
+    .await;
+
+    let hf = HuggingfaceSource::new(rewrite_transport(&srv.url), "hf_secret");
+    let m = model(SourceType::HuggingFace, "org/gated", "", "rev");
+    let rc = hf
+        .open(&CancellationToken::new(), &m, "w.bin", 0, 0)
+        .await
+        .expect("open");
+    assert_eq!(read_all(rc).await.expect("read"), b"plain");
+    assert_eq!(
+        *seen_auth.lock().expect("lock"),
+        vec![
+            (
+                "/org/gated/resolve/rev/w.bin".to_string(),
+                "Bearer hf_secret".to_string()
+            ),
+            ("/plain/w.bin".to_string(), String::new()),
+        ]
+    );
+}
+
+// Following redirects must refuse HTTPS -> HTTP downgrades and strip
+// Authorization across multi-hop cross-host/port redirects.
+#[tokio::test]
+async fn redirect_policy_blocks_https_downgrade_and_strips_auth_across_hops() {
+    // 1) HTTPS -> HTTP downgrade refused by redirect policy.
+    let plain_hit = Arc::new(AtomicUsize::new(0));
+    let ph = plain_hit.clone();
+    let plain_srv = serve(Arc::new(move |_| {
+        ph.fetch_add(1, Ordering::SeqCst);
+        respond(200, "should not be reached")
+    }))
+    .await;
+    let downgrade_target = format!("{}/leak", plain_srv.url);
+    let tls_srv = serve_on(
+        Arc::new(move |_| redirect(&downgrade_target)),
+        Some(tls_acceptor()),
+    )
+    .await;
+    let client = client_builder(false)
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("client");
+    let err = client
+        .get(format!("{}/start", tls_srv.url))
+        .header("Authorization", "Bearer hf_secret")
+        .send()
+        .await
+        .expect_err("HTTPS -> HTTP downgrade must be refused");
+    assert!(
+        err.to_string().contains("downgrade") || err.is_redirect(),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        plain_hit.load(Ordering::SeqCst),
+        0,
+        "downgraded HTTP server must never be contacted"
+    );
+
+    // 2) Multi-hop cross-port redirect using explicit HF_ENDPOINT strips Authorization on hops.
+    let hop2_auth = Arc::new(Mutex::new(None::<String>));
+    let h2a = hop2_auth.clone();
+    let hop2 = serve(Arc::new(move |r: Req| {
+        *h2a.lock().expect("lock") = Some(header(&r, "Authorization"));
+        respond(200, "final")
+    }))
+    .await;
+
+    let hop1_auth = Arc::new(Mutex::new(None::<String>));
+    let h1a = hop1_auth.clone();
+    let hop2_url = format!("{}/final", hop2.url);
+    let hop1 = serve(Arc::new(move |r: Req| {
+        *h1a.lock().expect("lock") = Some(header(&r, "Authorization"));
+        redirect(&hop2_url)
+    }))
+    .await;
+
+    let hub_auth = Arc::new(Mutex::new(None::<String>));
+    let ha = hub_auth.clone();
+    let hop1_url = format!("{}/hop1", hop1.url);
+    let hub = serve(Arc::new(move |r: Req| {
+        *ha.lock().expect("lock") = Some(header(&r, "Authorization"));
+        match r.uri().path() {
+            "/org/repo/resolve/refs%2Fpr%2F1/w.bin" => redirect(&hop1_url),
+            _ => not_found(),
+        }
+    }))
+    .await;
+
+    let t = Arc::new(Transport::new(false).expect("transport"));
+    let hf = HuggingfaceSource::with_endpoint(t, "hf_secret", &hub.url).expect("hf");
+    // Also exercises escaping '/' in revision ("refs/pr/1" -> "refs%2Fpr%2F1").
+    let m = model(SourceType::HuggingFace, "org/repo", "", "refs/pr/1");
+    let rc = hf
+        .open(&CancellationToken::new(), &m, "w.bin", 0, 0)
+        .await
+        .expect("open");
+    assert_eq!(read_all(rc).await.expect("read"), b"final");
+    assert_eq!(
+        hub_auth.lock().expect("lock").as_deref(),
+        Some("Bearer hf_secret")
+    );
+    assert_eq!(hop1_auth.lock().expect("lock").as_deref(), Some(""));
+    assert_eq!(hop2_auth.lock().expect("lock").as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn content_url_waiter_honors_cancel() {
+    // First HEAD hangs until the test ends; a second caller waiting on the
+    // per-file lock must cancel immediately when its token fires.
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = ln.accept().await {
+            held.push(s);
+        }
+    });
+    let hf = Arc::new(HuggingfaceSource::new(
+        rewrite_transport(&format!("http://{addr}")),
+        "",
+    ));
+    let m = Arc::new(model(SourceType::HuggingFace, "org/repo", "", "rev"));
+    let c1 = CancellationToken::new();
+    let first = {
+        let (hf, m, c1) = (hf.clone(), m.clone(), c1.clone());
+        tokio::spawn(async move { hf.open(&c1, &m, "w.bin", 0, 0).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let c2 = CancellationToken::new();
+    let c2_trigger = c2.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        c2_trigger.cancel();
+    });
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        hf.open(&c2, &m, "w.bin", 0, 0),
+    )
+    .await
+    .expect("second caller should cancel instead of blocking on first HEAD");
+    let err = res.err().expect("expected cancel error");
+    assert_eq!(err.kind(), ErrorKind::Canceled);
+    c1.cancel();
+    let _ = first.await;
+}
+
+#[tokio::test]
+async fn read_all_bounded_enforces_size_limit_and_timeout() {
+    let srv = serve(Arc::new(|_| respond(200, "x".repeat(1024)))).await;
+    let client = client_builder(false).build().expect("client");
+    let resp = client.get(&srv.url).send().await.expect("get");
+    let err = Transport::read_all_bounded(
+        &CancellationToken::new(),
+        resp,
+        128,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect_err("oversized body");
+    assert!(err.contains("exceeds 128 bytes"), "{err}");
+
+    // Stalled body hits timeout.
+    let ln = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        if let Ok((mut s, _)) = ln.accept().await {
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf")
+                .await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        }
+    });
+    let resp = client
+        .get(format!("http://{addr}/slow"))
+        .send()
+        .await
+        .expect("headers");
+    let err = Transport::read_all_bounded(
+        &CancellationToken::new(),
+        resp,
+        1024,
+        std::time::Duration::from_millis(100),
+    )
+    .await
+    .expect_err("stalled body");
+    assert_eq!(err, "context deadline exceeded");
 }
 
 // Beyond the Go tests.
@@ -634,10 +869,12 @@ async fn cancel_and_connect_errors() {
 }
 
 #[test]
-fn helpers_like_go() {
-    assert_eq!(range_header(0, 0), "bytes=0-");
-    assert_eq!(range_header(5, 0), "bytes=5-");
-    assert_eq!(range_header(2, 3), "bytes=2-4");
+fn helpers() {
+    assert_eq!(range_header(0, 0).unwrap(), "bytes=0-");
+    assert_eq!(range_header(5, 0).unwrap(), "bytes=5-");
+    assert_eq!(range_header(2, 3).unwrap(), "bytes=2-4");
+    assert!(range_header(-1, 5).is_err());
+    assert!(range_header(i64::MAX, 2).is_err());
     assert_eq!(
         path_escape("a b/c?d%e+f:g@h$i&j=k~l;m,n"),
         "a%20b%2Fc%3Fd%25e+f:g@h$i&j=k~l%3Bm%2Cn"

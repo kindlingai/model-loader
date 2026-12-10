@@ -1,4 +1,4 @@
-//! XXH64, the 64-bit xxHash, with seed 0 by default. Port of `internal/xxh64`.
+//! XXH64 (64-bit xxHash), defaulting to seed 0.
 //!
 //! gr8 records an XXH64 of every expert half in its index slices; a consumer can
 //! pass those to model-loader so it verifies the ranges it fetches before it
@@ -64,7 +64,7 @@ impl Digest {
 
     /// Adds `b` to the hash.
     pub fn write(&mut self, mut b: &[u8]) {
-        self.total += b.len() as u64;
+        self.total = self.total.wrapping_add(b.len() as u64);
         if self.n > 0 {
             let c = (32 - self.n).min(b.len());
             self.buf[self.n..self.n + c].copy_from_slice(&b[..c]);
@@ -145,11 +145,12 @@ pub fn sum64(b: &[u8]) -> u64 {
     d.sum64()
 }
 
-/// Reads a checksum written as hex, with or without a `0x` prefix, the way
-/// the selection and request API take it.
+/// Parses a hex checksum with an optional `0x` or `0X` prefix.
 pub fn parse(s: &str) -> Result<u64, String> {
-    let lower = s.to_lowercase();
-    let t = lower.strip_prefix("0x").unwrap_or(&lower);
+    let t = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if t.is_empty() || t.len() > 16 {
         return Err(format!("xxh64 {s:?}: want 1 to 16 hex digits"));
     }

@@ -1,4 +1,4 @@
-//! Port of `uncache_linux_test.go`.
+//! Linux page-cache eviction tests for [`uncache`].
 
 use std::fs::{self, File};
 use std::io::{Read, Write};

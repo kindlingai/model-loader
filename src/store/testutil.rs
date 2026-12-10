@@ -1,4 +1,4 @@
-//! Test helpers: the Go tests' `TestMain` and `withChunk`.
+//! Shared test helpers for chunk-size locking and temporary directories.
 
 use std::sync::{Mutex, MutexGuard};
 

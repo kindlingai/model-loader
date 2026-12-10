@@ -1,4 +1,4 @@
-//! The HTTP clients every source shares, and the content stream they return.
+//! Shared HTTP clients and cancellable response streams for origin sources.
 
 use std::future::Future;
 use std::io;
@@ -10,67 +10,78 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::Stream;
 use reqwest::header::HeaderMap;
+use reqwest::redirect::Policy;
 use reqwest::{Method, Url};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::{Body, Error, ErrorKind};
 
-/// How long a request waits for the response headers (Go's
-/// `ResponseHeaderTimeout`). There is no overall timeout: a file download
-/// can legitimately run for a long time.
+/// Maximum wait for response headers; full downloads have no overall deadline.
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Returns the client builder a source uses (Go's `NewClient`). With `http2`
-/// false it speaks only HTTP/1.1 to origins, so each range in flight has a
-/// TCP connection of its own; with it true, HTTP/2 is negotiated and every
-/// range to one host shares one connection, one congestion window. From a
-/// root on a 1 Gbps WAN, 8 ranges took 143 MiB/s over 8 HTTP/1.1
-/// connections and 93 MiB/s over one HTTP/2 connection
-/// (kindlingai/model-loader#49).
+/// Maximum size for small metadata responses (`manifest.json`, HF tree API).
+const MAX_METADATA_BYTES: usize = 64 << 20;
+
+/// Maximum read duration for small metadata response bodies.
+const METADATA_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum redirect hops followed by origin HTTP clients.
+const MAX_REDIRECTS: usize = 10;
+
+/// HTTP/2 initial stream flow-control window (4 MiB).
+const H2_STREAM_WINDOW: u32 = 4 << 20;
+/// HTTP/2 initial connection flow-control window (1 GiB).
+const H2_CONN_WINDOW: u32 = 1 << 30;
+
+/// Builds a redirect policy that caps hops at [`MAX_REDIRECTS`] and refuses
+/// HTTPS-to-HTTP scheme downgrades.
+fn safe_redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        if attempt.previous().iter().any(|u| u.scheme() == "https")
+            && attempt.url().scheme() == "http"
+        {
+            return attempt.error("refusing HTTPS to HTTP redirect downgrade");
+        }
+        attempt.follow()
+    })
+}
+
+/// Returns a `reqwest::ClientBuilder` configured for origin fetches.
+///
+/// With `http2` false, HTTP/1.1 is forced so concurrent ranges use separate TCP
+/// connections; with `http2` true, HTTP/2 is negotiated with large flow windows.
 pub fn client_builder(http2: bool) -> reqwest::ClientBuilder {
-    // A root serving pull-through issues many range GETs to one host (or
-    // its CDN). Keep enough connections alive for every pull worker, so
-    // ranges reuse them instead of each opening a new connection and DNS
-    // lookup (kindlingai/gr8#147). A root has at most -pull-workers ranges
-    // in flight, so over HTTP/1.1 it holds at most that many connections
-    // to a host.
     let b = reqwest::Client::builder()
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(90))
-        // Go's Transport here has no Proxy function: origins are reached
-        // directly, whatever the environment says.
         .no_proxy()
+        .redirect(safe_redirect_policy())
         .user_agent(concat!("model-loader/", env!("CARGO_PKG_VERSION")));
     if !http2 {
         return b.http1_only();
     }
-    // Go's HTTP/2 transport windows: 4 MiB a stream, 1 GiB a connection.
-    // hyper's smaller defaults cap throughput at high RTT.
     b.http2_initial_stream_window_size(H2_STREAM_WINDOW)
         .http2_initial_connection_window_size(H2_CONN_WINDOW)
 }
 
-/// Go's `transportDefaultStreamFlow`.
-const H2_STREAM_WINDOW: u32 = 4 << 20;
-/// Go's `transportDefaultConnFlow`.
-const H2_CONN_WINDOW: u32 = 1 << 30;
-
-/// Rewrites the URL a request goes to, after its headers are decided (the
-/// Go tests' `rewriteHostTransport`).
+/// Optional URL rewriter used by unit tests to aim requests at a local server.
 pub(super) type Rewrite = Arc<dyn Fn(&Url) -> Url + Send + Sync>;
 
-/// The clients a source sends requests with.
+/// HTTP clients shared by origin source implementations.
 pub(super) struct Transport {
-    /// Follows redirects, as Go's client does.
+    /// Follows redirects (with HTTPS downgrade protection).
     follow: reqwest::Client,
-    /// Returns a redirect as the response (Go's `http.ErrUseLastResponse`).
+    /// Returns redirects directly to the caller.
     no_redirect: reqwest::Client,
-    /// Tests point every request at a local server with this.
+    /// Test hook rewriting request URLs after headers are computed.
     pub(super) rewrite: Option<Rewrite>,
 }
 
-/// Why a request got no response.
+/// Failure modes from [`Transport::send`].
 pub(super) enum SendError {
     Canceled,
     HeaderTimeout,
@@ -78,8 +89,7 @@ pub(super) enum SendError {
 }
 
 impl SendError {
-    /// The cause, as Go's `url.Error.Err` would read: without the URL,
-    /// which for a signed CDN URL would let whoever reads the log fetch it.
+    /// Formats the error cause without exposing URLs (such as signed CDN URLs).
     pub(super) fn cause(&self) -> String {
         match self {
             SendError::Canceled => "context canceled".to_string(),
@@ -88,7 +98,6 @@ impl SendError {
         }
     }
 
-    /// The error kind it maps to.
     pub(super) fn kind(&self) -> ErrorKind {
         match self {
             SendError::Canceled => ErrorKind::Canceled,
@@ -96,8 +105,7 @@ impl SendError {
         }
     }
 
-    /// A source error: `prefix` then, as Go's `url.Error` writes it,
-    /// `Get "url": cause`.
+    /// Formats a source error mentioning the sanitized `url` (never a signed CDN URL).
     pub(super) fn with_url(&self, prefix: &str, method: &Method, url: &str) -> Error {
         let m = method.as_str();
         let verb = format!("{}{}", &m[..1], m[1..].to_lowercase());
@@ -112,27 +120,16 @@ impl SendError {
     }
 }
 
-/// A reqwest error and its causes, without the URL.
+/// Formats a `reqwest::Error` and its source chain. Callers strip URLs via
+/// [`reqwest::Error::without_url`] before storing or passing the error here.
 fn reqwest_cause(e: &reqwest::Error) -> String {
     let mut s = String::new();
     let mut cur: Option<&dyn std::error::Error> = Some(e);
-    let mut first = true;
     while let Some(err) = cur {
-        let text = if first {
-            // reqwest's own text names the URL; leave it out.
-            let t = err.to_string();
-            match t.find(" for url (") {
-                Some(i) => t[..i].to_string(),
-                None => t,
-            }
-        } else {
-            err.to_string()
-        };
         if !s.is_empty() {
             s.push_str(": ");
         }
-        s.push_str(&text);
-        first = false;
+        s.push_str(&err.to_string());
         cur = err.source();
     }
     s
@@ -142,14 +139,11 @@ impl Transport {
     pub(super) fn new(http2: bool) -> Result<Transport, reqwest::Error> {
         Ok(Transport {
             follow: client_builder(http2).build()?,
-            no_redirect: client_builder(http2)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            no_redirect: client_builder(http2).redirect(Policy::none()).build()?,
             rewrite: None,
         })
     }
 
-    /// Builds a transport from prepared clients (tests).
     #[cfg(test)]
     pub(super) fn from_clients(follow: reqwest::Client, no_redirect: reqwest::Client) -> Transport {
         Transport {
@@ -159,8 +153,7 @@ impl Transport {
         }
     }
 
-    /// Sends a request and waits for its response headers, at most
-    /// [`RESPONSE_HEADER_TIMEOUT`], or until `cancel` is cancelled.
+    /// Sends an HTTP request, bounded by [`RESPONSE_HEADER_TIMEOUT`] and `cancel`.
     pub(super) async fn send(
         &self,
         cancel: &CancellationToken,
@@ -183,26 +176,51 @@ impl Transport {
             _ = cancel.cancelled() => Err(SendError::Canceled),
             r = tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, fut) => match r {
                 Err(_) => Err(SendError::HeaderTimeout),
-                Ok(Err(e)) => Err(SendError::Request(e)),
+                Ok(Err(e)) => Err(SendError::Request(e.without_url())),
                 Ok(Ok(resp)) => Ok(resp),
             },
         }
     }
 
-    /// Reads a whole (small) response body, or fails when `cancel` is
-    /// cancelled.
+    /// Reads a small metadata response body bounded by [`MAX_METADATA_BYTES`],
+    /// [`METADATA_READ_TIMEOUT`], and `cancel`.
     pub(super) async fn read_all(
         cancel: &CancellationToken,
         resp: reqwest::Response,
     ) -> Result<Bytes, String> {
-        tokio::select! {
-            _ = cancel.cancelled() => Err("context canceled".to_string()),
-            r = resp.bytes() => r.map_err(|e| reqwest_cause(&e)),
+        Self::read_all_bounded(cancel, resp, MAX_METADATA_BYTES, METADATA_READ_TIMEOUT).await
+    }
+
+    /// Reads a response body up to `max_bytes` within `timeout`, aborting on `cancel`.
+    pub(super) async fn read_all_bounded(
+        cancel: &CancellationToken,
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Bytes, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut out = Vec::new();
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Err("context canceled".to_string()),
+                r = tokio::time::timeout_at(deadline, resp.chunk()) => r,
+            };
+            match next {
+                Err(_) => return Err("context deadline exceeded".to_string()),
+                Ok(Err(e)) => return Err(reqwest_cause(&e.without_url())),
+                Ok(Ok(None)) => return Ok(Bytes::from(out)),
+                Ok(Ok(Some(chunk))) => {
+                    if out.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(format!("response body exceeds {max_bytes} bytes"));
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+            }
         }
     }
 }
 
-/// A response body as a [`Body`], failing reads once `cancel` is cancelled.
+/// Wraps a `reqwest::Response` stream as a [`Body`] that aborts reads when `cancel` fires.
 pub(super) fn body(cancel: &CancellationToken, resp: reqwest::Response) -> Body {
     Box::pin(StreamBody {
         stream: Box::pin(resp.bytes_stream()),
@@ -243,7 +261,7 @@ impl AsyncRead for StreamBody {
             match self.stream.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(b))) => self.buf = b,
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::other(reqwest_cause(&e))));
+                    return Poll::Ready(Err(io::Error::other(reqwest_cause(&e.without_url()))));
                 }
                 Poll::Ready(None) => {
                     self.done = true;

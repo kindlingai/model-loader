@@ -1,6 +1,5 @@
-//! A model from the Hugging Face Hub (Go `huggingface.go`), through its
-//! plain HTTP API: the tree API for the file list, and for content the CDN
-//! URL each file's resolve URL redirects to (which supports Range).
+//! Hugging Face Hub origin source using the HTTP tree API and per-file cached
+//! CDN redirect URLs.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,18 +20,20 @@ use crate::catalog::Model;
 use crate::catalog::gofmt::quote;
 use crate::catalog::nullable;
 
-/// The Hub's host: the token only ever goes here, never to the CDN.
-const HUB_HOST: &str = "huggingface.co";
-
 pub(super) struct HuggingfaceSource {
     t: Arc<Transport>,
-    /// If set, sent as a bearer token so gated and private repos can be
-    /// fetched.
+    /// Normalized Hub base URL without trailing slash (default `https://huggingface.co`).
+    hub_base: String,
+    /// Required URL scheme to attach `HF_TOKEN` (`"https"` by default).
+    hub_scheme: String,
+    /// Required host to attach `HF_TOKEN` (lowercased).
+    hub_host: String,
+    /// Required effective port to attach `HF_TOKEN`.
+    hub_port: Option<u16>,
+    /// Bearer token for gated/private repos; only sent to the matching Hub endpoint.
     token: String,
-    /// Where each file's content is served, by its resolve URL. A file's
-    /// lock is held while it is resolved, so all the segments of a file wait
-    /// for one resolve. Entries are never pruned (about 1 KB per file ever
-    /// fetched).
+    /// Cached CDN URL per Hub resolve URL, protected by an async mutex so
+    /// concurrent segment fetches share a single HEAD resolve.
     files: Mutex<HashMap<String, Arc<tokio::sync::Mutex<String>>>>,
 }
 
@@ -63,20 +64,59 @@ struct HfRevisionInfo {
 }
 
 impl HuggingfaceSource {
+    #[cfg(test)]
     pub(super) fn new(t: Arc<Transport>, token: &str) -> Self {
-        HuggingfaceSource {
-            t,
-            token: token.to_string(),
-            files: Mutex::new(HashMap::new()),
-        }
+        Self::with_endpoint(t, token, crate::env::DEFAULT_HF_ENDPOINT)
+            .expect("default HF endpoint is valid")
     }
 
-    /// The headers of a request to `url`: the token, only to the Hub.
+    pub(super) fn with_endpoint(
+        t: Arc<Transport>,
+        token: &str,
+        endpoint: &str,
+    ) -> Result<Self, Error> {
+        let base = endpoint.trim().trim_end_matches('/');
+        let parsed = Url::parse(base).map_err(|e| {
+            Error::other(format!(
+                "huggingface source: invalid HF_ENDPOINT {}: {e}",
+                quote(endpoint)
+            ))
+        })?;
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+            return Err(Error::other(format!(
+                "huggingface source: invalid HF_ENDPOINT {}: missing host",
+                quote(endpoint)
+            )));
+        };
+        if scheme != "https" && scheme != "http" {
+            return Err(Error::other(format!(
+                "huggingface source: invalid HF_ENDPOINT {}: scheme must be http or https",
+                quote(endpoint)
+            )));
+        }
+        Ok(HuggingfaceSource {
+            t,
+            hub_base: base.to_string(),
+            hub_scheme: scheme,
+            hub_host: host.to_ascii_lowercase(),
+            hub_port: parsed.port_or_known_default(),
+            token: token.to_string(),
+            files: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Builds request headers for `url`, attaching `Authorization: Bearer` only
+    /// when `url` matches the configured Hub endpoint's scheme, host, and port
+    /// (never on an HTTPS-to-HTTP scheme downgrade or cross-host CDN redirect).
     fn headers(&self, url: &Url) -> HeaderMap {
         let mut h = HeaderMap::new();
         if !self.token.is_empty()
-            && url.host_str() == Some(HUB_HOST)
-            && url.port().is_none()
+            && url.scheme() == self.hub_scheme
+            && url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case(&self.hub_host))
+            && url.port_or_known_default() == self.hub_port
             && let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", self.token))
         {
             h.insert(AUTHORIZATION, v);
@@ -84,7 +124,6 @@ impl HuggingfaceSource {
         h
     }
 
-    /// Decodes the JSON answer to a GET of `u`.
     async fn get_json<T: DeserializeOwned>(
         &self,
         cancel: &CancellationToken,
@@ -109,16 +148,16 @@ impl HuggingfaceSource {
             .map_err(|e| Error::other(format!("huggingface source: decode {u}: {e}")))
     }
 
-    /// Resolves the revision (a branch, tag or commit) to its commit first,
-    /// and lists the files of that commit, so a branch that moves meanwhile
-    /// cannot mix two commits' files.
+    /// Resolves `m.revision` to its commit SHA first, then lists that commit's
+    /// file tree so moving branches cannot mix files across commits.
     async fn resolve_impl(&self, cancel: &CancellationToken, m: &Model) -> Result<Resolved, Error> {
         let repo = &m.source.repo;
         let info: HfRevisionInfo = self
             .get_json(
                 cancel,
                 &format!(
-                    "https://{HUB_HOST}/api/models/{repo}/revision/{}",
+                    "{}/api/models/{repo}/revision/{}",
+                    self.hub_base,
                     path_escape(&m.revision)
                 ),
             )
@@ -134,8 +173,8 @@ impl HuggingfaceSource {
             .get_json::<Option<Vec<HfTreeEntry>>>(
                 cancel,
                 &format!(
-                    "https://{HUB_HOST}/api/models/{repo}/tree/{}?recursive=true",
-                    info.sha
+                    "{}/api/models/{repo}/tree/{}?recursive=true",
+                    self.hub_base, info.sha
                 ),
             )
             .await?
@@ -151,10 +190,6 @@ impl HuggingfaceSource {
                 sha256: String::new(),
             };
             if let Some(lfs) = e.lfs {
-                // An LFS pointer file carries the real content's size and
-                // sha256. For a gated repo the caller has no access to, the
-                // Hub masks the sha256 with asterisks; downloads would then
-                // fail anyway.
                 if !is_sha256(&lfs.oid) {
                     return Err(Error::other(format!(
                         "huggingface source: {repo}@{}: no sha256 for {} (gated repo: request access on huggingface.co and set HF_TOKEN to a token that has it)",
@@ -178,11 +213,8 @@ impl HuggingfaceSource {
         })
     }
 
-    /// Where the file at resolve URL `hub` is served, asking the Hub only
-    /// when that is not known yet or is `stale`, a URL the caller found
-    /// expired. The Hub rate-limits resolve URLs far below the request rate
-    /// of a small-segment fetch, so each file is resolved once and its
-    /// segments go to the CDN (#43).
+    /// Resolves and caches the CDN download URL for `hub`, refreshing only when
+    /// uncached or matching `stale` (after an expired signed URL returns 403).
     async fn content_url(
         &self,
         cancel: &CancellationToken,
@@ -193,7 +225,18 @@ impl HuggingfaceSource {
             let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
             files.entry(hub.to_string()).or_default().clone()
         };
-        let mut url = file.lock().await;
+        let mut url = tokio::select! {
+            guard = file.lock() => guard,
+            () = cancel.cancelled() => {
+                return Err(Error::new(
+                    ErrorKind::Canceled,
+                    format!(
+                        "huggingface source: HEAD {hub}: Head {}: context canceled",
+                        quote(hub)
+                    ),
+                ));
+            }
+        };
         if !url.is_empty() && *url != stale {
             return Ok(url.clone());
         }
@@ -217,7 +260,6 @@ impl HuggingfaceSource {
             })?;
         let status = resp.status();
         if status == StatusCode::OK {
-            // The Hub serves the file itself.
             *url = hub.to_string();
         } else if status.is_redirection() {
             let loc = resp
@@ -242,7 +284,8 @@ impl HuggingfaceSource {
         Ok(url.clone())
     }
 
-    /// GETs (a range of) `u`. An error does not name `u`.
+    /// Sends a GET (optionally ranged) to `u`, omitting `u` from error messages
+    /// so signed CDN URLs are never logged.
     async fn get(
         &self,
         cancel: &CancellationToken,
@@ -261,8 +304,6 @@ impl HuggingfaceSource {
             .map_err(|e: SendError| (e.kind(), e.cause()))
     }
 
-    /// Reads a range of the file at `path`. Errors name its resolve URL, not
-    /// the signed CDN URL, which would let whoever reads the log fetch it.
     async fn open_impl(
         &self,
         cancel: &CancellationToken,
@@ -271,21 +312,30 @@ impl HuggingfaceSource {
         offset: i64,
         length: i64,
     ) -> Result<Body, Error> {
+        if offset < 0 {
+            return Err(Error::other(format!(
+                "huggingface source: invalid negative byte range offset {offset}"
+            )));
+        }
         let hub = join_url_path(
             &format!(
-                "https://{HUB_HOST}/{}/resolve/{}",
-                m.source.repo, m.revision
+                "{}/{}/resolve/{}",
+                self.hub_base,
+                m.source.repo,
+                path_escape(&m.revision)
             ),
             path,
         );
         let ranged = offset > 0 || length > 0;
-        let range = ranged.then(|| {
-            HeaderValue::from_str(&range_header(offset, length)).expect("a range header is ASCII")
-        });
+        let range = if ranged {
+            let hdr = range_header(offset, length)?;
+            Some(HeaderValue::from_str(&hdr).expect("a range header is ASCII"))
+        } else {
+            None
+        };
         let u = self.content_url(cancel, &hub, "").await?;
         let mut resp = self.get(cancel, &u, range.as_ref()).await;
         if matches!(&resp, Ok(r) if r.status() == StatusCode::FORBIDDEN) {
-            // The signed CDN URL has expired: resolve the file again.
             drop(resp);
             let u = self.content_url(cancel, &hub, &u).await?;
             resp = self.get(cancel, &u, range.as_ref()).await;
@@ -333,7 +383,6 @@ fn is_sha256(s: &str) -> bool {
     is_hex(s, 64)
 }
 
-/// Reports whether `s` is a git commit id, as the Hub gives them.
 fn is_commit(s: &str) -> bool {
     is_hex(s, 40)
 }

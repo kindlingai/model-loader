@@ -1,9 +1,8 @@
-//! Port of the Go package `internal/source`.
+//! Origin source abstraction and registry.
 //!
-//! Resolves a catalog model into a concrete file list and fetches file
-//! content from its origin. Each [`SourceType`](crate::catalog::SourceType)
-//! has one implementation here; the transfer engine only ever talks to the
-//! [`Source`] trait, never to a specific origin's API directly.
+//! Resolves a catalog model into a file list and fetches byte ranges from its
+//! origin. Each [`SourceType`](crate::catalog::SourceType) has one
+//! implementation behind [`Source`].
 
 mod http;
 mod huggingface;
@@ -27,52 +26,46 @@ use self::http::HttpSource;
 use self::huggingface::HuggingfaceSource;
 use self::transport::Transport;
 
-/// Go's `ErrRangeIgnored` text: the origin answered a request for part of a
-/// file with the whole file.
+/// Returned when an origin ignores a `Range` header and answers with `200 OK`.
 pub const ERR_RANGE_IGNORED: &str = "origin ignored the Range header";
 
-/// One file as an origin describes it, before any bytes are fetched.
+/// File metadata reported by an origin prior to download.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct File {
-    /// The file's path in the model, slash-separated.
+    /// Slash-separated path within the model.
     pub path: String,
-    /// The file's size in bytes.
+    /// Size in bytes.
     pub size: i64,
-    /// The origin's own sha256 of the content, in hex, when it gives one
-    /// (a Hugging Face LFS file's oid); empty otherwise. The transfer engine
-    /// computes its own either way and cross-checks this one.
+    /// Optional origin-reported SHA-256 hex digest (e.g. Hugging Face LFS oid).
     pub sha256: String,
 }
 
-/// A model's file list as learned from its origin.
+/// Resolved file list for a model revision from its origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resolved {
-    /// The commit the requested revision resolved to, when the origin has
-    /// commits; `files` are of it.
+    /// Resolved git commit hash, or empty when the origin has no commits.
     pub commit: String,
-    /// The files.
+    /// Files belonging to the revision.
     pub files: Vec<File>,
 }
 
-/// A stream of file content (Go's `io.ReadCloser`); dropping it closes it.
+/// Async stream of file bytes; dropping closes the underlying response.
 pub type Body = Pin<Box<dyn AsyncRead + Send>>;
 
-/// A boxed future, so [`Source`] can be a trait object.
+/// Boxed `Send` future returned by [`Source`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Fetches model data from one kind of origin (HTTP, Hugging Face, ...). A
-/// node only ever uses a Source when it is in root mode and needs to fetch
-/// something no LAN peer has yet.
+/// Fetches model metadata and file byte ranges from an origin.
 pub trait Source: Send + Sync {
-    /// The file list for a model/revision.
+    /// Resolves the file list for a model revision.
     fn resolve<'a>(
         &'a self,
         cancel: &'a CancellationToken,
         m: &'a Model,
     ) -> BoxFuture<'a, Result<Resolved, Error>>;
 
-    /// A reader for bytes `[offset, offset+length)` of one file; `length <= 0`
-    /// means to EOF. Cancelling `cancel` also fails reads of the body.
+    /// Opens a stream for bytes `[offset, offset+length)` of `path`;
+    /// `length <= 0` reads through EOF. Cancelling `cancel` aborts reads.
     fn open<'a>(
         &'a self,
         cancel: &'a CancellationToken,
@@ -83,18 +76,18 @@ pub trait Source: Send + Sync {
     ) -> BoxFuture<'a, Result<Body, Error>>;
 }
 
-/// What kind of failure an [`Error`] is.
+/// Classification of a source [`Error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
-    /// Go's `ErrRangeIgnored`.
+    /// Origin returned `200 OK` to a ranged request.
     RangeIgnored,
-    /// The cancellation token was cancelled (Go's `context.Canceled`).
+    /// Operation stopped because its cancellation token fired.
     Canceled,
-    /// Anything else.
+    /// Any other failure.
     Other,
 }
 
-/// An error from a source. Its text follows the Go implementation's.
+/// An error returned by a [`Source`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     kind: ErrorKind,
@@ -110,12 +103,12 @@ impl Error {
         Error::new(ErrorKind::Other, msg)
     }
 
-    /// What kind of failure this is.
+    /// Returns the error category.
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
 
-    /// Go's `errors.Is(err, ErrRangeIgnored)`.
+    /// Whether this error indicates the origin ignored a `Range` header.
     pub fn is_range_ignored(&self) -> bool {
         self.kind == ErrorKind::RangeIgnored
     }
@@ -129,33 +122,37 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Dispatches to the right [`Source`] for a model's source type (Go's
-/// `source.New` and `Registry`).
+/// Dispatches catalog models to their configured [`Source`] implementation.
 pub struct Registry {
     http: Arc<HttpSource>,
     hf: Arc<HuggingfaceSource>,
 }
 
 impl Registry {
-    /// Builds the sources, with clients from [`client_builder`]`(http2)`.
-    /// `hf_token`, if not empty, authenticates Hugging Face requests (gated
-    /// or private repos).
+    /// Builds HTTP and Hugging Face sources using [`client_builder`]`(http2)`.
+    /// Non-empty `hf_token` authenticates requests to the configured Hugging
+    /// Face endpoint (`HF_ENDPOINT`, defaulting to `https://huggingface.co`).
     pub fn new(http2: bool, hf_token: &str) -> Result<Registry, Error> {
         let t = Transport::new(http2)
             .map_err(|e| Error::other(format!("source: build HTTP client: {e}")))?;
-        Ok(Registry::with_transport(Arc::new(t), hf_token))
+        let endpoint = crate::env::hf_endpoint();
+        Self::with_transport_and_endpoint(Arc::new(t), hf_token, &endpoint)
     }
 
-    fn with_transport(t: Arc<Transport>, hf_token: &str) -> Registry {
-        Registry {
-            http: Arc::new(HttpSource::new(t.clone())),
-            hf: Arc::new(HuggingfaceSource::new(t, hf_token)),
-        }
+    fn with_transport_and_endpoint(
+        t: Arc<Transport>,
+        hf_token: &str,
+        hf_endpoint: &str,
+    ) -> Result<Registry, Error> {
+        let hf = HuggingfaceSource::with_endpoint(t.clone(), hf_token, hf_endpoint)?;
+        Ok(Registry {
+            http: Arc::new(HttpSource::new(t)),
+            hf: Arc::new(hf),
+        })
     }
 
-    /// A registry that sends every request to `target`'s scheme, host and
-    /// port, whatever its URL (for other modules' tests: Go's tests pass a
-    /// client whose transport does this).
+    /// Test helper that redirects every outbound request to `target`'s scheme,
+    /// host, and port.
     #[cfg(test)]
     pub(crate) fn routed_to(target: &str) -> Registry {
         let target = reqwest::Url::parse(target).expect("target URL");
@@ -173,10 +170,11 @@ impl Registry {
             let _ = u.set_port(target.port());
             u
         }));
-        Registry::with_transport(Arc::new(t), "")
+        Registry::with_transport_and_endpoint(Arc::new(t), "", crate::env::DEFAULT_HF_ENDPOINT)
+            .expect("registry")
     }
 
-    /// The source for `m`'s source type (Go's `Registry.For`).
+    /// Returns the [`Source`] matching `m.source.kind`.
     pub fn for_model(&self, m: &Model) -> Result<Arc<dyn Source>, Error> {
         match &m.source.kind {
             SourceType::Http => Ok(self.http.clone()),
@@ -189,16 +187,29 @@ impl Registry {
     }
 }
 
-/// A Range header value; `length <= 0` means to EOF.
-fn range_header(offset: i64, length: i64) -> String {
-    if length <= 0 {
-        return format!("bytes={offset}-");
+/// Formats an HTTP `Range` header value; `length <= 0` reads to EOF.
+fn range_header(offset: i64, length: i64) -> Result<String, Error> {
+    if offset < 0 {
+        return Err(Error::other(format!(
+            "source: invalid negative byte range offset {offset}"
+        )));
     }
-    format!("bytes={}-{}", offset, offset + length - 1)
+    if length <= 0 {
+        return Ok(format!("bytes={offset}-"));
+    }
+    let end = offset
+        .checked_add(length)
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| {
+            Error::other(format!(
+                "source: byte range offset {offset} length {length} overflows i64"
+            ))
+        })?;
+    Ok(format!("bytes={offset}-{end}"))
 }
 
-/// The bytes Go's `url.PathEscape` escapes: all but letters, digits and
-/// `-._~$&+:=@`.
+/// Percent-encoding set for URL path segments (leaves unreserved and sub-delims
+/// matching RFC 3986 path segment characters unescaped).
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -211,20 +222,18 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'=')
     .remove(b'@');
 
-/// Go's `url.PathEscape`.
+/// Percent-encodes a single URL path segment.
 fn path_escape(s: &str) -> String {
     utf8_percent_encode(s, PATH_SEGMENT).to_string()
 }
 
-/// Appends a slash-separated relative path to a base URL, escaping each
-/// segment so paths with spaces or other reserved characters survive.
+/// Appends a slash-separated relative path to `base`, escaping each segment.
 fn join_url_path(base: &str, rel_path: &str) -> String {
     let segments: Vec<String> = rel_path.split('/').map(path_escape).collect();
     format!("{}/{}", base.trim_end_matches('/'), segments.join("/"))
 }
 
-/// Decodes the first JSON value of `data`, as Go's `json.Decoder.Decode`
-/// does (anything after it is not read).
+/// Decodes the first JSON value from `data`, ignoring any trailing content.
 fn decode_first<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, String> {
     match serde_json::Deserializer::from_slice(data)
         .into_iter::<T>()

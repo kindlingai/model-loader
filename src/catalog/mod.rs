@@ -1,9 +1,8 @@
-//! Port of the Go package `internal/catalog`.
+//! Fleet-wide model catalog and per-node selection configuration (TOML).
 //!
-//! The catalog is the fleet-wide desired-state file: every model the fleet
-//! might want, pinned to a source and revision. model-loader does not sync
-//! this file itself; it is handed to each node by whatever deploys it (a
-//! ConfigMap, a bind mount, a file dropped by a site layer).
+//! The catalog lists every model the fleet may serve, pinned to a source and
+//! revision. A node's selection file picks whole models or partial file/range
+//! subsets from the catalog.
 
 pub(crate) mod gofmt;
 mod pathmatch;
@@ -11,9 +10,10 @@ mod pieces;
 
 use std::collections::HashSet;
 use std::fmt;
+use std::io::Read as _;
 use std::path::Path;
 
-use serde::de::{DeserializeOwned, Deserializer};
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
 pub use pathmatch::{ERR_BAD_PATTERN, path_match};
@@ -21,10 +21,27 @@ pub use pieces::{ByteRange, FileRanges, Pieces, match_path, validate_glob};
 
 use gofmt::quote;
 
-/// An error from parsing or validating a catalog or selection. Its text is
-/// the Go implementation's.
+/// Upper bound on catalog and selection file sizes read from disk (16 MiB).
+const MAX_CONFIG_BYTES: u64 = 16 << 20;
+
+/// An error from loading, parsing, or validating a catalog or selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(pub String);
+pub struct Error(pub String, Option<std::io::ErrorKind>);
+
+impl Error {
+    pub(crate) fn other(msg: impl Into<String>) -> Self {
+        Error(msg.into(), None)
+    }
+
+    pub(crate) fn io(msg: impl Into<String>, kind: std::io::ErrorKind) -> Self {
+        Error(msg.into(), Some(kind))
+    }
+
+    /// Whether loading failed because the target file does not exist.
+    pub fn is_not_found(&self) -> bool {
+        self.1 == Some(std::io::ErrorKind::NotFound)
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -36,13 +53,13 @@ impl std::error::Error for Error {}
 
 impl From<String> for Error {
     fn from(s: String) -> Self {
-        Error(s)
+        Error(s, None)
     }
 }
 
 impl From<&str> for Error {
     fn from(s: &str) -> Self {
-        Error(s.to_string())
+        Error(s.to_string(), None)
     }
 }
 
@@ -58,7 +75,7 @@ pub enum SourceType {
 }
 
 impl SourceType {
-    /// The YAML value.
+    /// The string representation (`"http"`, `"huggingface"`, or raw value).
     pub fn as_str(&self) -> &str {
         match self {
             SourceType::Http => "http",
@@ -184,29 +201,26 @@ pub struct Catalog {
     pub models: Vec<Model>,
 }
 
-/// Reads a `catalog.yaml` document.
+/// Parses a `catalog.toml` document.
 pub fn parse(data: &[u8]) -> Result<Catalog, Error> {
-    let c: Catalog = decode_yaml(data).map_err(|e| Error(format!("parse catalog: {e}")))?;
+    let text =
+        std::str::from_utf8(data).map_err(|e| Error::other(format!("parse catalog: {e}")))?;
+    let c: Catalog =
+        toml::from_str(text).map_err(|e| Error::other(format!("parse catalog: {e}")))?;
     c.validate()?;
     Ok(c)
 }
 
-/// Reads and parses a `catalog.yaml` file from disk.
+/// Reads and parses a `catalog.toml` file from disk.
 pub fn load(path: impl AsRef<Path>) -> Result<Catalog, Error> {
-    let path = path.as_ref();
-    let data = std::fs::read(path).map_err(|e| {
-        Error(format!(
-            "load catalog: {}",
-            gofmt::path_error("open", path, &e)
-        ))
-    })?;
+    let data = read_bounded(path.as_ref(), "load catalog")?;
     parse(&data)
 }
 
 impl Catalog {
-    /// Checks that every entry is well formed and each (name, revision) pair
+    /// Checks that every entry is well formed and each `(name, revision)` pair
     /// appears once. One name may be pinned at several revisions; every node
-    /// keys models by name@revision.
+    /// keys models by `name@revision`.
     pub fn validate(&self) -> Result<(), Error> {
         let mut seen = HashSet::with_capacity(self.models.len());
         for (i, m) in self.models.iter().enumerate() {
@@ -220,12 +234,22 @@ impl Catalog {
                 )
                 .into());
             }
+            if !crate::store::Store::valid_model(&m.name) {
+                return Err(format!("catalog: model {name}: invalid model name").into());
+            }
             let key = format!("{}@{}", m.name, m.revision);
             if !seen.insert(key.clone()) {
                 return Err(format!("catalog: duplicate model {key}").into());
             }
             if m.revision.is_empty() {
                 return Err(format!("catalog: model {name}: revision is required (pin it)").into());
+            }
+            if !crate::store::Store::valid_revision(&m.revision) {
+                return Err(format!(
+                    "catalog: model {name}: invalid revision {}",
+                    quote(&m.revision)
+                )
+                .into());
             }
             match &m.source.kind {
                 SourceType::HuggingFace if m.source.repo.is_empty() => {
@@ -300,7 +324,7 @@ impl Selection {
         Ok(())
     }
 
-    /// Reports whether `name` is selected: shell-style globs (`path.Match`
+    /// Reports whether `name` is selected: shell-style globs (`path_match`
     /// semantics), and `*` meaning everything.
     pub fn matches(&self, name: &str) -> bool {
         self.wanted
@@ -309,73 +333,50 @@ impl Selection {
     }
 }
 
-/// Reads a node's local selection file.
-pub fn load_selection(path: impl AsRef<Path>) -> Result<Selection, Error> {
-    let path = path.as_ref();
-    let data = std::fs::read(path).map_err(|e| {
-        Error(format!(
-            "load selection: {}",
-            gofmt::path_error("open", path, &e)
-        ))
-    })?;
-    let s: Selection = decode_yaml(&data).map_err(|e| Error(format!("parse selection: {e}")))?;
+/// Parses a `selection.toml` document.
+pub fn parse_selection(data: &[u8]) -> Result<Selection, Error> {
+    let text =
+        std::str::from_utf8(data).map_err(|e| Error::other(format!("parse selection: {e}")))?;
+    let s: Selection =
+        toml::from_str(text).map_err(|e| Error::other(format!("parse selection: {e}")))?;
     s.validate()?;
     Ok(s)
 }
 
-/// Decodes the first YAML document of `data` as Go's `yaml.v3` decoder with
-/// `KnownFields(true)` does: no document is `EOF`, a null document is the
-/// zero value.
-fn decode_yaml<T: DeserializeOwned + Default>(data: &[u8]) -> Result<T, String> {
-    if !has_document(data) {
-        return Err("EOF".to_string());
-    }
-    if let Some(mut v) = with_merge_keys(data) {
-        // yaml.v3 applies `<<` merge keys; shared catalog anchors need them.
-        v.apply_merge().map_err(|e| e.to_string())?;
-        return Option::<T>::deserialize(v)
-            .map(Option::unwrap_or_default)
-            .map_err(|e| e.to_string());
-    }
-    match serde_yaml_ng::Deserializer::from_slice(data).next() {
-        None => Err("EOF".to_string()),
-        Some(doc) => Option::<T>::deserialize(doc)
-            .map(Option::unwrap_or_default)
-            .map_err(|e| e.to_string()),
-    }
+/// Reads and parses a node's local `selection.toml` file.
+pub fn load_selection(path: impl AsRef<Path>) -> Result<Selection, Error> {
+    let data = read_bounded(path.as_ref(), "load selection")?;
+    parse_selection(&data)
 }
 
-/// The first document of `data` as a value, if it has a `<<` merge key.
-/// Other documents keep the streaming decoder and its error positions.
-fn with_merge_keys(data: &[u8]) -> Option<serde_yaml_ng::Value> {
-    fn has_merge(v: &serde_yaml_ng::Value) -> bool {
-        match v {
-            serde_yaml_ng::Value::Mapping(m) => m
-                .iter()
-                .any(|(k, v)| k.as_str() == Some("<<") || has_merge(v)),
-            serde_yaml_ng::Value::Sequence(s) => s.iter().any(has_merge),
-            serde_yaml_ng::Value::Tagged(t) => has_merge(&t.value),
-            _ => false,
-        }
+/// Reads at most [`MAX_CONFIG_BYTES`] from `path`.
+fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>, Error> {
+    let f = std::fs::File::open(path).map_err(|e| {
+        Error::io(
+            format!("{label}: {}", gofmt::path_error("open", path, &e)),
+            e.kind(),
+        )
+    })?;
+    let mut data = Vec::new();
+    f.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| {
+            Error::io(
+                format!("{label}: {}", gofmt::path_error("read", path, &e)),
+                e.kind(),
+            )
+        })?;
+    if data.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Error::other(format!(
+            "{label}: {}: file exceeds {MAX_CONFIG_BYTES} bytes",
+            path.display()
+        )));
     }
-    if !data.windows(2).any(|w| w == b"<<") {
-        return None;
-    }
-    let doc = serde_yaml_ng::Deserializer::from_slice(data).next()?;
-    let v = serde_yaml_ng::Value::deserialize(doc).ok()?;
-    has_merge(&v).then_some(v)
+    Ok(data)
 }
 
-/// Reports whether `data` has anything but blank lines and comments, which
-/// `yaml.v3` reads as no document at all.
-fn has_document(data: &[u8]) -> bool {
-    data.split(|&b| b == b'\n').any(|line| {
-        let t = line.trim_ascii();
-        !t.is_empty() && t[0] != b'#'
-    })
-}
-
-/// Deserializes a field that Go leaves at its zero value when it is null.
+/// Deserializes a field that defaults to its zero value when null (for JSON
+/// callers) or absent.
 pub(crate) fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,

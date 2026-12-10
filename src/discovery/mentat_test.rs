@@ -1,5 +1,4 @@
-//! Port of `mentat_test.go`, with Go's httptest servers as local hyper servers, plus a table
-//! of edge cases the Go implementation answered (testdata/go_oracle.txt).
+//! Mentat discovery and record publication unit tests.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -467,62 +466,96 @@ async fn new_mentat_rejects() {
     }
 }
 
-/// Not in the Go tests: every NewMentat answer, normHost answer and record encoding in
-/// testdata/go_oracle.txt, which the Go implementation wrote, is the same here.
 #[test]
-fn matches_go_oracle() {
-    let json = |s: &str| -> String { serde_json::from_str(s).expect("oracle string") };
-    let mut n = 0;
-    for line in include_str!("testdata/go_oracle.txt").lines() {
-        let Some((kind, rest)) = line.split_once(' ') else {
-            continue;
-        };
-        let f: Vec<&str> = rest.split('\t').collect();
-        match kind {
-            "URL" => {
-                let input = json(f[0]);
-                let got = Mentat::new(&input, 7762, Vec::new());
-                match (f[1], got) {
-                    ("ERR", Err(e)) => {
-                        assert_eq!(e.to_string(), json(f[2]), "NewMentat({input:?})")
-                    }
-                    ("OK", Ok(m)) => {
-                        assert_eq!(m.inner.status_url, json(f[2]), "NewMentat({input:?})");
-                        assert_eq!(m.inner.record_url, json(f[3]), "NewMentat({input:?})");
-                    }
-                    (want, got) => panic!(
-                        "NewMentat({input:?}) = {:?}, Go: {want}",
-                        got.map(|m| m.inner.status_url.clone())
-                    ),
-                }
-            }
-            "PORT" => {
-                let port: i64 = f[0].parse().expect("port");
-                let err = Mentat::new("http://h", port, Vec::new())
-                    .err()
-                    .expect("port error");
-                assert_eq!(err.to_string(), json(f[1]));
-            }
-            "HOST" => {
-                let input = json(f[0]);
-                let want = (f[2] == "true").then(|| json(f[1]));
-                assert_eq!(norm_host(&input), want, "normHost({input:?})");
-            }
-            "REC" => {
-                let rec: MentatRecord = serde_json::from_str(rest).expect("record");
-                let mut got = serde_json::to_string(&rec).expect("encode");
-                // Go's nil holdings; the Rust record has none to tell apart, and Publish always
-                // sends a list.
-                if rest.contains(r#""holdings":null"#) {
-                    got = got.replace(r#""holdings":[]"#, r#""holdings":null"#);
-                }
-                assert_eq!(got, rest);
-            }
-            _ => continue,
-        }
-        n += 1;
+fn no_proxy_and_norm_host_edge_cases() {
+    for h in [
+        "localhost",
+        "LOCALHOST",
+        "LocalHost",
+        "127.0.0.1",
+        "127.0.0.2",
+        "::1",
+        "[::1]",
+        "::ffff:127.0.0.1",
+    ] {
+        assert!(no_proxy(h), "no_proxy({h:?}) should be true");
     }
-    assert!(n >= 93, "{n} oracle lines");
+    for h in ["example.com", "10.0.0.1", "fd00::1", "[fd00::1]"] {
+        assert!(!no_proxy(h), "no_proxy({h:?}) should be false");
+    }
+    assert_eq!(norm_host("[fd00::1]"), Some("fd00::1".to_owned()));
+    assert_eq!(norm_host("::ffff:10.0.0.5"), Some("10.0.0.5".to_owned()));
+    assert_eq!(norm_host("0.0.0.0"), None);
+    assert_eq!(norm_host("::"), None);
+    assert_eq!(norm_host("bad host"), None);
+    assert_eq!(norm_host("node-1.lan"), Some("node-1.lan".to_owned()));
+}
+
+#[tokio::test]
+async fn mentat_prunes_dead_probes_and_caps_candidates() {
+    let body = Arc::new(Mutex::new(
+        r#"{"node_id":"a","peers":{"b":{"link_ip":"10.0.0.2","addrs":["10.0.0.2","10.0.0.3"],"alive":true}}}"#
+            .to_owned(),
+    ));
+    let b = body.clone();
+    let ts = serve(Arc::new(move |_, path, _| {
+        let data = b.lock().expect("lock").clone();
+        Box::pin(async move {
+            if path != "/status" {
+                return (404, Vec::new());
+            }
+            (200, data.into_bytes())
+        })
+    }))
+    .await;
+    let mut m = new_mentat(&ts.url);
+    let tries = Arc::new(AtomicUsize::new(0));
+    set_dial(
+        &mut m,
+        HashSet::from(["10.0.0.3:7762".to_owned()]),
+        tries.clone(),
+    );
+    assert_eq!(peers_of(&m).await, Ok(vec![Peer::new("10.0.0.3:7762")]));
+    assert!(lock(&m.inner.state).probes.contains_key("b"));
+
+    // Mark node b dead; next fetch must prune its probe cache entry.
+    *body.lock().expect("lock") =
+        r#"{"node_id":"a","peers":{"b":{"link_ip":"10.0.0.2","alive":false}}}"#.to_owned();
+    forget_answer(&m);
+    assert_eq!(peers_of(&m).await, Ok(Vec::new()));
+    assert!(!lock(&m.inner.state).probes.contains_key("b"));
+
+    // Candidate probing is capped at MAX_PROBE_CANDIDATES.
+    tries.store(0, Ordering::SeqCst);
+    let many: Vec<String> = (1..=20).map(|i| format!("10.1.0.{i}")).collect();
+    assert_eq!(m.inner.choose("big", &many, 7762).await, "10.1.0.1");
+    assert_eq!(tries.load(Ordering::SeqCst), MAX_PROBE_CANDIDATES);
+}
+
+#[tokio::test]
+async fn mentat_send_preserves_cancel_on_non_204_body() {
+    use tokio::io::AsyncWriteExt;
+    let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = ln.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = ln.accept().await {
+            let _ = s
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\npart")
+                .await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+    let m = new_mentat(&format!("http://{addr}"));
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trigger.cancel();
+    });
+    let err = m.publish(&cancel, None).await.expect_err("cancelled");
+    assert!(err.is_canceled(), "expected canceled error, got: {err}");
 }
 
 /// Callers that overlap share one fetch, and its answer serves for MENTAT_TTL; a caller whose

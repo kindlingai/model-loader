@@ -1,21 +1,18 @@
-//! Go-flavoured helpers the store needs to behave as the Go package does:
-//! lexical paths as Go's `path.Clean`, `filepath.Join` and `filepath.Dir`,
-//! OS errors worded as Go's `*fs.PathError`, `errors.Join`, `%q` quoting,
-//! and the file reads and writes the store makes.
+//! Filesystem, path, and OS error helpers for the local content store.
 
 use std::fmt;
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Locks `m`, ignoring poisoning: every value the store guards stays
-/// consistent between statements.
+/// Locks `m`, recovering from poisoning.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Go's `path.Clean`: the shortest lexically equivalent slash path.
+/// Returns the shortest lexically equivalent slash-separated path.
 pub(crate) fn clean(p: &str) -> String {
     if p.is_empty() {
         return ".".to_string();
@@ -45,8 +42,7 @@ pub(crate) fn clean(p: &str) -> String {
     }
 }
 
-/// Go's `filepath.Join` on Unix: the non-empty elements joined by `/`,
-/// cleaned; "" if every element is empty.
+/// Joins non-empty slash-separated path elements and cleans the result.
 pub(crate) fn join(elems: &[&str]) -> String {
     let parts: Vec<&str> = elems.iter().copied().filter(|e| !e.is_empty()).collect();
     if parts.is_empty() {
@@ -55,7 +51,7 @@ pub(crate) fn join(elems: &[&str]) -> String {
     clean(&parts.join("/"))
 }
 
-/// Go's `filepath.Dir` on Unix.
+/// Returns all but the last element of a slash-separated path, cleaned.
 pub(crate) fn dir_of(p: &str) -> String {
     match p.rfind('/') {
         Some(i) => clean(&p[..=i]),
@@ -63,31 +59,17 @@ pub(crate) fn dir_of(p: &str) -> String {
     }
 }
 
-/// Go's `path.IsAbs`.
-pub(crate) fn is_abs(p: &str) -> bool {
-    p.starts_with('/')
+/// Returns the final element of a slash-separated path.
+pub(crate) fn base_of(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
 }
 
-/// The text Go gives an OS error: the errno's message with a lower-case
-/// first letter ("no such file or directory"), or the error's own text.
+/// Formats an OS error without Rust's `(os error N)` suffix, lower-cased.
 pub(crate) fn go_text(e: &io::Error) -> String {
-    let Some(code) = e.raw_os_error() else {
-        return e.to_string();
-    };
-    let s = io::Error::from_raw_os_error(code).to_string();
-    let s = match s.rfind(" (os error ") {
-        Some(i) => s[..i].to_string(),
-        None => s,
-    };
-    let mut c = s.chars();
-    match c.next() {
-        Some(first) => first.to_lowercase().chain(c).collect(),
-        None => s,
-    }
+    crate::catalog::gofmt::os_error(e)
 }
 
-/// An OS error on a path, worded as Go's `*fs.PathError`: "open /x: no
-/// such file or directory". The cause is its source.
+/// An OS error associated with an operation and path.
 #[derive(Debug)]
 pub struct PathError {
     op: &'static str,
@@ -107,7 +89,7 @@ impl std::error::Error for PathError {
     }
 }
 
-/// Wraps `err` as a Go `*fs.PathError` for `op` on `path`, keeping its kind.
+/// Wraps `err` with `op` and `path`, preserving its [`io::ErrorKind`].
 pub(crate) fn path_err(op: &'static str, path: &str, err: io::Error) -> io::Error {
     io::Error::new(
         err.kind(),
@@ -119,7 +101,7 @@ pub(crate) fn path_err(op: &'static str, path: &str, err: io::Error) -> io::Erro
     )
 }
 
-/// A bare errno, worded as Go's `syscall.Errno`.
+/// A bare errno formatted consistently with [`PathError`].
 #[derive(Debug)]
 pub struct Errno(io::Error);
 
@@ -135,33 +117,23 @@ impl std::error::Error for Errno {
     }
 }
 
-/// An errno as an `io::Error` worded as Go's.
+/// Converts a raw errno code to an [`io::Error`].
 pub(crate) fn errno(code: i32) -> io::Error {
     let e = io::Error::from_raw_os_error(code);
     io::Error::new(e.kind(), Errno(e))
 }
 
-/// The last errno as an `io::Error` worded as Go's.
-pub(crate) fn last_errno() -> io::Error {
-    errno(
-        io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO),
-    )
-}
-
-/// `fmt.Errorf("<prefix>: %w", e)`, keeping e's kind.
+/// Prefixes an [`io::Error`] message while keeping its [`io::ErrorKind`].
 pub(crate) fn wrap(prefix: impl fmt::Display, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{prefix}: {e}"))
 }
 
-/// An error with a message and no cause, as `errors.New` / `fmt.Errorf`.
+/// Constructs an [`io::Error`] of kind `Other`.
 pub(crate) fn other(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
-/// Go's `errors.Join`: nil for no errors, else their messages one per
-/// line, with the first one's kind.
+/// Combines multiple errors into one newline-separated error.
 pub(crate) fn join_errors(errs: Vec<io::Error>) -> io::Result<()> {
     let Some(first) = errs.first() else {
         return Ok(());
@@ -178,40 +150,12 @@ pub(crate) fn join_errors(errs: Vec<io::Error>) -> io::Result<()> {
     Err(io::Error::new(kind, msg))
 }
 
-/// Go's `%q` of a string: double-quoted with Go escapes.
+/// Double-quotes a string with escape sequences for diagnostic messages.
 pub(crate) fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x80 && c.is_control() => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c if c.is_control() => {
-                let v = c as u32;
-                if v <= 0xffff {
-                    out.push_str(&format!("\\u{v:04x}"));
-                } else {
-                    out.push_str(&format!("\\U{v:08x}"));
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    crate::catalog::gofmt::quote(s)
 }
 
-/// `os.MkdirAll(dir, 0o755)`.
+/// Creates `dir` and any missing parent directories with mode 0755.
 pub(crate) fn mkdir_all(dir: &str) -> io::Result<()> {
     DirBuilder::new()
         .recursive(true)
@@ -220,7 +164,7 @@ pub(crate) fn mkdir_all(dir: &str) -> io::Result<()> {
         .map_err(|e| path_err("mkdir", dir, e))
 }
 
-/// How to open a file, as the `os.O_*` flags Go passes.
+/// Open flags for [`open_file`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Flags {
     pub write: bool,
@@ -230,7 +174,7 @@ pub(crate) struct Flags {
     pub nofollow: bool,
 }
 
-/// `os.OpenFile(path, flags, 0o644)`.
+/// Opens a file with mode 0644 on creation.
 pub(crate) fn open_file(path: &str, fl: Flags) -> io::Result<File> {
     let mut o = OpenOptions::new();
     o.read(fl.read || !fl.write)
@@ -244,14 +188,18 @@ pub(crate) fn open_file(path: &str, fl: Flags) -> io::Result<File> {
     o.open(path).map_err(|e| path_err("open", path, e))
 }
 
-/// `os.Open(path)`.
+/// Opens a file read-only without following symlinks.
 pub(crate) fn open_read(path: &str) -> io::Result<File> {
-    open_file(path, Flags::default())
+    open_file(
+        path,
+        Flags {
+            nofollow: true,
+            ..Flags::default()
+        },
+    )
 }
 
-/// Reads into `buf` at `off` until it is full or the file ends, as Go's
-/// `ReadAt`; returns how many bytes it read and the error that stopped
-/// it early, if any.
+/// Reads into `buf` at `off` until full, EOF, or an error occurs.
 pub(crate) fn read_full_at(f: &File, buf: &mut [u8], off: u64) -> (usize, Option<io::Error>) {
     let mut got = 0;
     while got < buf.len() {
@@ -265,7 +213,7 @@ pub(crate) fn read_full_at(f: &File, buf: &mut [u8], off: u64) -> (usize, Option
     (got, None)
 }
 
-/// `os.Remove(path)`.
+/// Removes a file or empty directory.
 pub(crate) fn remove(path: &str) -> io::Result<()> {
     let r = match std::fs::symlink_metadata(path) {
         Ok(md) if md.is_dir() => std::fs::remove_dir(path),
@@ -274,7 +222,7 @@ pub(crate) fn remove(path: &str) -> io::Result<()> {
     r.map_err(|e| path_err("remove", path, e))
 }
 
-/// `os.Remove(path)`, an error unless it is gone already.
+/// Removes `path`, ignoring `NotFound`.
 pub(crate) fn remove_if_exists(path: &str) -> io::Result<()> {
     match remove(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -282,10 +230,101 @@ pub(crate) fn remove_if_exists(path: &str) -> io::Result<()> {
     }
 }
 
-/// `os.Rename(from, to)`, worded as Go's `*os.LinkError`.
+/// Atomically renames `from` to `to`.
 pub(crate) fn rename(from: &str, to: &str) -> io::Result<()> {
     std::fs::rename(from, to)
         .map_err(|e| io::Error::new(e.kind(), format!("rename {from} {to}: {}", go_text(&e))))
+}
+
+/// Flushes directory metadata for `dir` so renames and new entries survive crashes.
+pub(crate) fn sync_dir(dir: &str) -> io::Result<()> {
+    let d = File::open(dir).map_err(|e| path_err("open", dir, e))?;
+    d.sync_all().map_err(|e| path_err("sync", dir, e))
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Removes a temporary file on drop unless disarmed after rename.
+struct RemoveOnDrop {
+    path: String,
+    active: bool,
+}
+
+impl RemoveOnDrop {
+    fn new(path: String) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Creates a unique dot-prefixed temporary file in `dir` with `O_CREAT|O_EXCL|O_NOFOLLOW`.
+fn create_unique_temp(dir: &str, base: &str) -> io::Result<(String, File)> {
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..1024 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{base}.{pid}.{seq}.tmp");
+        let tmp_path = join(&[dir, &tmp_name]);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_path)
+        {
+            Ok(f) => return Ok((tmp_path, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(path_err("open", &tmp_path, e)),
+        }
+    }
+    let e = last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists));
+    Err(path_err("open", &join(&[dir, &format!(".{base}.tmp")]), e))
+}
+
+/// Durably writes `data` to `path` via a unique sibling temporary file,
+/// `fsync`, atomic rename, and parent-directory `fsync`.
+pub(crate) fn write_atomic(path: &str, data: &[u8]) -> io::Result<()> {
+    write_atomic_with(path, |tmp_path, f| {
+        f.write_all(data)
+            .map_err(|e| path_err("write", tmp_path, e))
+    })
+}
+
+/// Durably streams `src` to `path` via a unique sibling temporary file,
+/// `fsync`, atomic rename, and parent-directory `fsync`.
+pub(crate) fn write_atomic_reader(path: &str, src: &mut dyn Read) -> io::Result<()> {
+    write_atomic_with(path, |tmp_path, f| {
+        io::copy(src, f)
+            .map(|_| ())
+            .map_err(|e| path_err("copy", tmp_path, e))
+    })
+}
+
+fn write_atomic_with(
+    path: &str,
+    write_fn: impl FnOnce(&str, &mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = dir_of(path);
+    let base = base_of(path);
+    let (tmp_path, mut tmp) = create_unique_temp(&dir, base)?;
+    let mut cleanup = RemoveOnDrop::new(tmp_path.clone());
+    write_fn(&tmp_path, &mut tmp)?;
+    tmp.sync_all().map_err(|e| path_err("sync", &tmp_path, e))?;
+    drop(tmp);
+    rename(&tmp_path, path)?;
+    cleanup.disarm();
+    sync_dir(&dir)
 }
 
 #[cfg(test)]
@@ -293,7 +332,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_as_go() {
+    fn clean_paths() {
         for (input, want) in [
             ("", "."),
             ("a/b", "a/b"),
@@ -318,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_as_go() {
+    fn error_formatting() {
         let e = path_err("open", "/x", io::Error::from_raw_os_error(libc::ENOENT));
         assert_eq!(e.to_string(), "open /x: no such file or directory");
         assert_eq!(e.kind(), io::ErrorKind::NotFound);

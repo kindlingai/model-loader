@@ -1,5 +1,5 @@
-//! Partial selections: some files of a model, whole, and byte ranges of
-//! others (Go `pieces.go`).
+//! Partial selections: whole files matched by globs and byte ranges of
+//! individual files.
 
 use serde::{Deserialize, Serialize};
 
@@ -154,30 +154,48 @@ pub fn validate_glob(g: &str) -> Result<(), String> {
 }
 
 /// Reports whether the slash-separated path `p` matches glob `g`. Each
-/// segment of `g` matches one segment of `p` with `path.Match` semantics,
+/// segment of `g` matches one segment of `p` with `path_match` semantics,
 /// except `**`, which matches zero or more whole segments. An invalid glob
 /// matches nothing.
 pub fn match_path(g: &str, p: &str) -> bool {
-    let g: Vec<&str> = g.split('/').collect();
-    let p: Vec<&str> = p.split('/').collect();
-    match_segments(&g, &p)
+    let mut pat: Vec<&str> = Vec::new();
+    for seg in g.split('/') {
+        if seg == "**" && pat.last() == Some(&"**") {
+            continue;
+        }
+        pat.push(seg);
+    }
+    let path: Vec<&str> = p.split('/').collect();
+    match_segments(&pat, &path)
 }
 
-fn match_segments(mut g: &[&str], mut p: &[&str]) -> bool {
-    while let Some((&first, rest)) = g.split_first() {
-        if first == "**" {
-            return (0..=p.len()).any(|i| match_segments(rest, &p[i..]));
+fn match_segments(g: &[&str], p: &[&str]) -> bool {
+    let m = p.len();
+    let mut dp = vec![false; m + 1];
+    let mut next = vec![false; m + 1];
+    dp[0] = true;
+    for &seg_pat in g {
+        if seg_pat == "**" {
+            let mut any = false;
+            for j in 0..=m {
+                any = any || dp[j];
+                next[j] = any;
+            }
+        } else {
+            next[0] = false;
+            let mut matched_any = false;
+            for j in 1..=m {
+                let ok = dp[j - 1] && path_match(seg_pat, p[j - 1]) == Ok(true);
+                next[j] = ok;
+                matched_any = matched_any || ok;
+            }
+            if !matched_any {
+                return false;
+            }
         }
-        let Some((&seg, prest)) = p.split_first() else {
-            return false;
-        };
-        if path_match(first, seg) != Ok(true) {
-            return false;
-        }
-        g = rest;
-        p = prest;
+        std::mem::swap(&mut dp, &mut next);
     }
-    p.is_empty()
+    dp[m]
 }
 
 #[cfg(test)]
@@ -212,21 +230,35 @@ mod tests {
     }
 
     #[test]
+    fn test_match_path_no_backtracking_blowup() {
+        let glob = format!("{}z", "**/".repeat(30));
+        let path = format!("{}y", "a/".repeat(30));
+        assert!(!match_path(&glob, &path));
+        let alt_glob = format!("{}z", "**/a/".repeat(20));
+        let alt_path = format!("{}y", "a/".repeat(25));
+        assert!(!match_path(&alt_glob, &alt_path));
+        assert!(match_path(&alt_glob, &format!("{}z", "a/".repeat(25))));
+    }
+
+    #[test]
     fn test_load_selection_partial() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("selection.yaml");
+        let path = dir.path().join("selection.toml");
         let body = r#"
-wanted: [small]
-partial:
-  - model: glm
-    revision: r1
-    include: ["*.json", "dense/**"]
-    exclude: ["dense/vision-*"]
-    ranges:
-      - path: experts/exlr8-layer-003.k4.safetensors
-        ranges:
-          - {offset: 0, length: 4096}
-          - {offset: 1048576, length: 65536}
+wanted = ["small"]
+
+[[partial]]
+model = "glm"
+revision = "r1"
+include = ["*.json", "dense/**"]
+exclude = ["dense/vision-*"]
+
+[[partial.ranges]]
+path = "experts/exlr8-layer-003.k4.safetensors"
+ranges = [
+  { offset = 0, length = 4096 },
+  { offset = 1048576, length = 65536 },
+]
 "#;
         std::fs::write(&path, body).expect("write");
         let s = load_selection(&path).expect("load_selection");
@@ -257,28 +289,34 @@ partial:
     #[test]
     fn test_load_selection_rejects_bad_partial() {
         for (name, body) in [
-            ("no model", "partial:\n  - include: ['*']\n"),
-            ("bad glob", "partial:\n  - model: m\n    include: ['[']\n"),
+            ("no model", "[[partial]]\ninclude = [\"*\"]\n"),
+            (
+                "bad glob",
+                "[[partial]]\nmodel = \"m\"\ninclude = [\"[\"]\n",
+            ),
             (
                 "zero length",
-                "partial:\n  - model: m\n    ranges: [{path: a, ranges: [{offset: 0, length: 0}]}]\n",
+                "[[partial]]\nmodel = \"m\"\n[[partial.ranges]]\npath = \"a\"\nranges = [{ offset = 0, length = 0 }]\n",
             ),
             (
                 "negative",
-                "partial:\n  - model: m\n    ranges: [{path: a, ranges: [{offset: -1, length: 4}]}]\n",
+                "[[partial]]\nmodel = \"m\"\n[[partial.ranges]]\npath = \"a\"\nranges = [{ offset = -1, length = 4 }]\n",
             ),
             (
                 "no path",
-                "partial:\n  - model: m\n    ranges: [{ranges: [{offset: 0, length: 4}]}]\n",
+                "[[partial]]\nmodel = \"m\"\n[[partial.ranges]]\nranges = [{ offset = 0, length = 4 }]\n",
             ),
             (
                 "no ranges",
-                "partial:\n  - model: m\n    ranges: [{path: a}]\n",
+                "[[partial]]\nmodel = \"m\"\n[[partial.ranges]]\npath = \"a\"\n",
             ),
-            ("unknown field", "partial:\n  - model: m\n    files: [a]\n"),
+            (
+                "unknown field",
+                "[[partial]]\nmodel = \"m\"\nfiles = [\"a\"]\n",
+            ),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("selection.yaml");
+            let path = dir.path().join("selection.toml");
             std::fs::write(&path, body).expect("write");
             match load_selection(&path) {
                 Ok(_) => panic!("{name}: load_selection: want an error"),

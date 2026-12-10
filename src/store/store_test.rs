@@ -1,9 +1,9 @@
-//! Port of `store_test.go`.
+//! Store unit tests.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 
 use super::testutil::{temp_dir, with_chunk};
 use super::*;
@@ -201,22 +201,103 @@ fn ensure_file_truncates_to_size() {
     };
     let f = s.ensure_file("m", "r1", &fm).unwrap();
     assert_eq!(f.metadata().unwrap().len(), 4096);
+
+    // Compare against a reference dir/file created with the same modes under the
+    // current process umask, without mutating process-global umask.
+    let ref_dir = dir.path().join("ref_dir");
+    fs::DirBuilder::new().mode(0o755).create(&ref_dir).unwrap();
+    let want_dir_mode = fs::metadata(&ref_dir).unwrap().permissions().mode() & 0o777;
+    let ref_file = dir.path().join("ref_file");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&ref_file)
+        .unwrap();
+    let want_file_mode = fs::metadata(&ref_file).unwrap().permissions().mode() & 0o777;
+
     let mode = fs::metadata(s.file_path("m", "r1", "sub/dir"))
         .unwrap()
         .permissions()
         .mode();
-    assert_eq!(mode & 0o777, 0o755 & !umask());
+    assert_eq!(mode & 0o777, want_dir_mode);
     let mode = f.metadata().unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o644 & !umask());
+    assert_eq!(mode & 0o777, want_file_mode);
 }
 
-/// The process umask, which applies to every file the store creates.
-fn umask() -> u32 {
-    // SAFETY: umask swaps an integer; it is set back at once.
-    let old = unsafe { libc::umask(0o022) };
-    // SAFETY: as above.
-    unsafe { libc::umask(old) };
-    old as u32
+#[test]
+fn ensure_file_rejects_symlink() {
+    let _c = with_chunk(1);
+    let dir = temp_dir();
+    let s = Store::open(dir.path()).unwrap();
+    let other = temp_dir();
+    let outside = other.path().join("outside.bin");
+    fs::write(&outside, b"keep").unwrap();
+    let dest = s.file_path("m", "r1", "a.bin");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &dest).unwrap();
+
+    let fm = FileManifest {
+        path: "a.bin".into(),
+        size: 4096,
+        ..Default::default()
+    };
+    assert!(
+        s.ensure_file("m", "r1", &fm).is_err(),
+        "ensure_file followed symlink"
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+}
+
+#[test]
+fn store_rejects_path_traversal() {
+    let _c = with_chunk(1);
+    let dir = temp_dir();
+    let s = Store::open(dir.path()).unwrap();
+    let fm = FileManifest {
+        path: "a.bin".into(),
+        size: 10,
+        ..Default::default()
+    };
+    for bad_model in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+        assert!(!Store::valid_model(bad_model), "{bad_model:?}");
+        assert!(s.load_manifest(bad_model, "r1").is_err());
+        assert!(!s.has_manifest(bad_model, "r1"));
+        assert!(s.ensure_file(bad_model, "r1", &fm).is_err());
+        assert_eq!(s.model_dir(bad_model, "r1"), PathBuf::new());
+        assert_eq!(s.file_path(bad_model, "r1", "a.bin"), PathBuf::new());
+    }
+    for bad_rev in [
+        "", ".", "..", "/r1", "r1/", "a/../b", "a/./b", "a//b", "a\\b", "r1\0x",
+    ] {
+        assert!(!Store::valid_revision(bad_rev), "{bad_rev:?}");
+        assert!(s.load_manifest("m", bad_rev).is_err());
+        assert!(!s.has_manifest("m", bad_rev));
+        assert!(s.ensure_file("m", bad_rev, &fm).is_err());
+        assert_eq!(s.model_dir("m", bad_rev), PathBuf::new());
+    }
+    for bad_path in [
+        "",
+        ".",
+        "..",
+        "/etc/passwd",
+        "a/",
+        "../a",
+        "a/../b",
+        "a/./b",
+        "a//b",
+        "a\\b",
+        "a\0b",
+    ] {
+        assert!(!Store::valid_rel_path(bad_path), "{bad_path:?}");
+        let bad_fm = FileManifest {
+            path: bad_path.into(),
+            size: 10,
+            ..Default::default()
+        };
+        assert!(s.ensure_file("m", "r1", &bad_fm).is_err());
+        assert_eq!(s.file_path("m", "r1", bad_path), PathBuf::new());
+    }
 }
 
 // Reverify drops a held segment whose bytes on disk no longer match, and
@@ -281,9 +362,10 @@ fn manifest_validate() {
         ..Default::default()
     };
     let man = |files: Vec<FileManifest>, commit: &str| Manifest {
+        model: "m".into(),
+        revision: "r1".into(),
         commit: commit.into(),
         files,
-        ..Default::default()
     };
     let empty = FileManifest {
         path: "empty".into(),
@@ -301,23 +383,35 @@ fn manifest_validate() {
         ("too few hashes", fm("a", 25, 10, &["h0", "h1"])),
         ("no seg size", fm("a", 25, 0, &["h0"])),
         ("negative size", fm("a", -1, 0, &[])),
+        ("dot", fm(".", 0, 0, &[])),
         ("dotdot", fm("../etc/passwd", 0, 0, &[])),
         ("inner dotdot", fm("a/../../b", 0, 0, &[])),
         ("absolute", fm("/etc/passwd", 0, 0, &[])),
         ("unclean", fm("a//b", 0, 0, &[])),
         ("empty path", fm("", 0, 0, &[])),
         ("backslash", fm("a\\..\\b", 0, 0, &[])),
+        ("nul byte", fm("a\0b", 0, 0, &[])),
     ] {
         assert!(
             man(vec![f], "").validate().is_err(),
             "{name}: Validate = nil"
         );
     }
+    for bad_model in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+        let mut m = man(vec![ok.clone()], "");
+        m.model = bad_model.into();
+        assert!(m.validate().is_err(), "model {bad_model:?}");
+    }
+    for bad_rev in ["", ".", "..", "/r1", "r1/", "a/../b", "a\\b", "r1\0x"] {
+        let mut m = man(vec![ok.clone()], "");
+        m.revision = bad_rev.into();
+        assert!(m.validate().is_err(), "revision {bad_rev:?}");
+    }
     assert_eq!(
         man(vec![ok.clone(), ok.clone()], "")
             .validate()
             .unwrap_err(),
-        r#"manifest @: duplicate path "dir/a.bin""#
+        r#"manifest m@r1: duplicate path "dir/a.bin""#
     );
     for c in [
         "0123456789abcdef0123456789abcdef01234567".to_string(),
@@ -338,7 +432,7 @@ fn manifest_validate() {
     }
     assert_eq!(
         man(vec![ok.clone()], "main").validate().unwrap_err(),
-        r#"manifest @: invalid commit "main""#
+        r#"manifest m@r1: invalid commit "main""#
     );
 }
 
@@ -349,6 +443,8 @@ fn manifest_validate_overflow() {
     let _c = with_chunk(1);
     let max = i64::MAX;
     let m = Manifest {
+        model: "m".into(),
+        revision: "r1".into(),
         files: vec![FileManifest {
             path: "a".into(),
             size: max,
@@ -360,6 +456,8 @@ fn manifest_validate_overflow() {
     m.validate().unwrap();
     assert_eq!(m.files[0].num_segments(), 1);
     let m = Manifest {
+        model: "m".into(),
+        revision: "r1".into(),
         files: vec![FileManifest {
             path: "a".into(),
             size: max,
@@ -554,18 +652,20 @@ fn state_saved() {
     // A save that fails removes the old file, which may mark held a
     // segment since found bad: a consumer reading the store then sees
     // nothing held. The next good save writes it again.
-    let path = s.state_path("m", "r1");
-    fs::create_dir(format!("{path}.tmp")).unwrap();
+    let path = s.checked_state_path("m", "r1").unwrap();
+    s.fail_state_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     rs.drop_segment(&m.files[0], 0);
     assert!(
         s.save_state(&rs).is_err(),
-        "SaveState = nil with its temp file blocked"
+        "SaveState = nil with injected write failure"
     );
     assert!(
         fs::metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
         "stale state file still there after a failed save"
     );
-    fs::remove_dir(format!("{path}.tmp")).unwrap();
+    s.fail_state_write
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     s.save_state(&rs).unwrap();
     fs::metadata(&path).expect("state file not written again");
 }

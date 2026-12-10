@@ -1,4 +1,4 @@
-//! Port of `discovery_test.go`.
+//! Discovery unit tests for static, Kubernetes DNS, and multi backends.
 
 use std::collections::HashMap;
 use std::io;

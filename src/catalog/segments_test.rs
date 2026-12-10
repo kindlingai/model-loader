@@ -1,4 +1,4 @@
-//! Go `segments_test.go`.
+//! Segment size rule parsing and validation tests.
 
 use super::*;
 
@@ -6,13 +6,21 @@ use super::*;
 fn test_segment_sizes() {
     let c = parse(
         br#"
-models:
-  - name: glm
-    revision: main
-    source: {type: huggingface, repo: kindlingai/glm}
-    segment_sizes:
-      - {path: "experts/*.k?.safetensors", size: 65536}
-      - {path: "experts/**", size: 1048576}
+[[models]]
+name = "glm"
+revision = "main"
+
+[models.source]
+type = "huggingface"
+repo = "kindlingai/glm"
+
+[[models.segment_sizes]]
+path = "experts/*.k?.safetensors"
+size = 65536
+
+[[models.segment_sizes]]
+path = "experts/**"
+size = 1048576
 "#,
     )
     .expect("parse");
@@ -25,19 +33,19 @@ models:
         assert_eq!(m.segment_size_for(path), want, "{path}");
     }
     for (name, rule) in [
-        ("not a block multiple", r#"{path: "a", size: 5000}"#),
-        ("too small", r#"{path: "a", size: 0}"#),
-        ("too large", r#"{path: "a", size: 134217728}"#),
-        ("bad glob", r#"{path: "[", size: 65536}"#),
+        ("not a block multiple", r#"{ path = "a", size = 5000 }"#),
+        ("too small", r#"{ path = "a", size = 0 }"#),
+        ("too large", r#"{ path = "a", size = 134217728 }"#),
+        ("bad glob", r#"{ path = "[", size = 65536 }"#),
     ] {
         let doc = format!(
-            "
-models:
-  - name: glm
-    revision: main
-    source: {{type: huggingface, repo: kindlingai/glm}}
-    segment_sizes: [{rule}]
-"
+            r#"
+[[models]]
+name = "glm"
+revision = "main"
+source = {{ type = "huggingface", repo = "kindlingai/glm" }}
+segment_sizes = [{rule}]
+"#
         );
         assert!(parse(doc.as_bytes()).is_err(), "{name}: parsed");
     }

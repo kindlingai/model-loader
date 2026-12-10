@@ -1,46 +1,41 @@
 //! Per-file download state of a revision: which segments are held and how
-//! each was verified. Port of `state.go`.
+//! each was verified.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use time::OffsetDateTime;
 
 use super::checks::RangeCheck;
-use super::json::{Pair, go_time, go_zero_time, nil_if_empty, null_default};
-use super::manifest::{FileManifest, MAX_SEGMENTS_PER_FILE, Manifest};
+use super::json::{RevisionStateJson, go_zero_time};
+use super::manifest::{FileManifest, Manifest};
 use super::osx::lock;
 
-/// Trust mode: the segment's sha256 matched the manifest. A segment of a
-/// file whose manifest entry has segment hashes is always verified this
-/// way.
+/// Trust mode: the segment's SHA-256 matched the manifest.
 pub const TRUST_MANIFEST: &str = "manifest";
-/// Trust mode: a root fetched the segment from the model's origin (over
-/// TLS) for a file it had no segment hashes for, and recorded its sha256.
+/// Trust mode: a root fetched the segment from the model's origin over TLS for
+/// a file with no manifest segment hashes, and recorded its SHA-256.
 pub const TRUST_ORIGIN: &str = "origin";
-/// Trust mode: as [`TRUST_ORIGIN`], and every range a consumer supplied a
-/// checksum for in the segment matched it.
+/// Trust mode: as [`TRUST_ORIGIN`], and every consumer checksum covering the
+/// segment matched.
 pub const TRUST_REQUESTER: &str = "requester";
 
-// Trust modes in memory, one byte per segment. The zero value is
-// TRUST_MANIFEST, so a file verified whole needs none.
-const T_MANIFEST: u8 = 0;
-const T_ORIGIN: u8 = 1;
-const T_REQUESTER: u8 = 2;
+// Compact in-memory trust codes (one byte per segment).
+pub(super) const T_MANIFEST: u8 = 0;
+pub(super) const T_ORIGIN: u8 = 1;
+pub(super) const T_REQUESTER: u8 = 2;
 
-fn trust_code(t: &str) -> u8 {
+pub(super) fn trust_code(t: &str) -> u8 {
     match t {
         "" | TRUST_MANIFEST => T_MANIFEST,
         TRUST_REQUESTER => T_REQUESTER,
-        // TRUST_ORIGIN, or a mode this version does not know: the weakest
-        // a held segment can have, never a stronger one than it was.
+        // TRUST_ORIGIN, or an unrecognized future mode: weakest trust level.
         _ => T_ORIGIN,
     }
 }
 
-fn trust_name(c: u8) -> &'static str {
+pub(super) fn trust_name(c: u8) -> &'static str {
     match c {
         T_ORIGIN => TRUST_ORIGIN,
         T_REQUESTER => TRUST_REQUESTER,
@@ -48,197 +43,29 @@ fn trust_name(c: u8) -> &'static str {
     }
 }
 
-/// Download progress for one file within a revision: which segments have
-/// been verified so far, and how.
-///
-/// On disk a file has `held`, the held segments as half-open index ranges.
-/// A file of 64 MiB segments also has `segments_done`, one bool per
-/// segment. A file of smaller segments ([`FileManifest::small`]) has only
-/// `held`, keeps its segments' sha256 in a side file and its trust as
-/// ranges, so a state file stays small however many segments a file has.
+/// Download progress for one file within a revision: which segments have been
+/// verified so far, and how.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileState {
-    /// The file's manifest path.
+    /// Manifest-relative path of the file.
     pub path: String,
-    /// Held whole and checked whole.
+    /// Held whole and verified against its whole-file SHA-256.
     pub complete: bool,
-    /// `segments_done[i]` is true once segment i has been written and
-    /// verified.
+    /// `segments_done[i]` is true once segment `i` has been written and verified.
     pub segments_done: Vec<bool>,
-    /// `segment_sha256[i]` is segment i's sha256, for a file of 64 MiB
-    /// segments whose manifest entry has no segment hashes. Empty
-    /// otherwise.
+    /// Per-segment SHA-256 for 64 MiB-segment files whose manifest lacks segment hashes.
     pub segment_sha256: Vec<String>,
-    /// `trust[i]` is how segment i was verified, a trust code. Empty, or a
-    /// zero entry, means TRUST_MANIFEST.
-    trust: Vec<u8>,
-    /// The consumer checksums ([`RangeCheck::key`]) that matched the bytes
-    /// held, so each is checked once.
+    /// Compact per-segment trust codes; empty means every segment is `TRUST_MANIFEST`.
+    pub(super) trust: Vec<u8>,
+    /// Consumer checksum keys ([`RangeCheck::key`]) that matched the held bytes.
     pub checked: Vec<String>,
-    /// `used[c]` is when chunk c was last fetched or served, in Unix
-    /// seconds; 0 if never recorded.
+    /// Last fetched/served Unix timestamp per chunk; 0 if never recorded.
     pub used: Vec<i64>,
-    /// Every segment was held and the whole file did not match its sha256,
-    /// yet the segments matched the manifest's segment hashes. Nothing of
-    /// the file is served while it is set.
+    /// True when every segment is held yet the whole-file check failed. Nothing
+    /// of the file is served while set.
     pub whole_failed: bool,
-    /// Set for a file of segments smaller than a chunk; picks the encoding
-    /// on disk.
-    small: bool,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
-/// A FileState on disk.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct FileStateJson {
-    #[serde(deserialize_with = "null_default")]
-    path: String,
-    #[serde(deserialize_with = "null_default")]
-    complete: bool,
-    /// Written for a file of 64 MiB segments only; `null` when it has no
-    /// segments, as Go writes a nil slice. Read as absent when `null`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    segments_done: Option<Option<Vec<bool>>>,
-    /// Every held segment, as half-open index ranges.
-    #[serde(deserialize_with = "null_default")]
-    held: Vec<Pair>,
-    #[serde(
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "null_default"
-    )]
-    segment_sha256: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    trust: Option<Vec<String>>,
-    #[serde(
-        skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "null_default"
-    )]
-    trust_runs: BTreeMap<String, Vec<Pair>>,
-    #[serde(
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "null_default"
-    )]
-    checked: Vec<String>,
-    #[serde(
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "null_default"
-    )]
-    used: Vec<i64>,
-    #[serde(skip_serializing_if = "is_false", deserialize_with = "null_default")]
-    whole_failed: bool,
-}
-
-fn pairs(runs: &[[usize; 2]]) -> Vec<Pair> {
-    runs.iter()
-        .map(|r| Pair([r[0] as i64, r[1] as i64]))
-        .collect()
-}
-
-impl Serialize for FileState {
-    /// Writes the file as the store contract in docs/design.md has it.
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut j = FileStateJson {
-            path: self.path.clone(),
-            complete: self.complete,
-            held: pairs(&runs(&self.segments_done)),
-            segment_sha256: self.segment_sha256.clone(),
-            checked: self.checked.clone(),
-            used: self.used.clone(),
-            whole_failed: self.whole_failed,
-            ..FileStateJson::default()
-        };
-        if self.small {
-            if !self.trust.is_empty() {
-                for c in T_ORIGIN..=T_REQUESTER {
-                    let mut out: Vec<[usize; 2]> = Vec::new();
-                    for r in runs(&self.segments_done) {
-                        for i in r[0]..r[1] {
-                            if self.trust.get(i) == Some(&c) {
-                                match out.last_mut() {
-                                    Some(last) if last[1] == i => last[1] = i + 1,
-                                    _ => out.push([i, i + 1]),
-                                }
-                            }
-                        }
-                    }
-                    if !out.is_empty() {
-                        j.trust_runs.insert(trust_name(c).to_string(), pairs(&out));
-                    }
-                }
-            }
-        } else {
-            // Go saves a copy whose empty list is nil, which it writes as
-            // null.
-            j.segments_done =
-                Some((!self.segments_done.is_empty()).then(|| self.segments_done.clone()));
-            if !self.trust.is_empty() {
-                j.trust = Some(
-                    self.trust
-                        .iter()
-                        .map(|&c| {
-                            if c == T_MANIFEST {
-                                String::new()
-                            } else {
-                                trust_name(c).to_string()
-                            }
-                        })
-                        .collect(),
-                );
-            }
-        }
-        j.serialize(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for FileState {
-    /// Reads what [`Serialize`], or an older version, wrote.
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let j = FileStateJson::deserialize(d)?;
-        let mut fs = FileState {
-            path: j.path,
-            complete: j.complete,
-            segment_sha256: j.segment_sha256,
-            checked: j.checked,
-            used: j.used,
-            whole_failed: j.whole_failed,
-            ..FileState::default()
-        };
-        match j.segments_done.flatten() {
-            Some(done) => fs.segments_done = done,
-            None => {
-                fs.small = true;
-                fs.segments_done = from_runs(&j.held, 0);
-            }
-        }
-        let n = fs.segments_done.len();
-        if let Some(trust) = j.trust {
-            fs.trust = vec![T_MANIFEST; n];
-            for (i, t) in trust.iter().enumerate().take(n) {
-                fs.trust[i] = trust_code(t);
-            }
-        }
-        for (name, runs) in &j.trust_runs {
-            let c = trust_code(name);
-            if c == T_MANIFEST {
-                continue;
-            }
-            if fs.trust.is_empty() {
-                fs.trust = vec![T_MANIFEST; n];
-            }
-            for r in runs {
-                let first = r.0[0].max(0);
-                let end = r.0[1].min(n as i64);
-                for i in first..end {
-                    fs.trust[i as usize] = c;
-                }
-            }
-        }
-        Ok(fs)
-    }
+    /// True for files whose segment size is smaller than a chunk; selects compact on-disk encoding.
+    pub(super) small: bool,
 }
 
 /// Packs `done` into half-open index ranges of held segments.
@@ -260,32 +87,12 @@ pub fn runs(done: &[bool]) -> Vec<[usize; 2]> {
     out
 }
 
-/// Unpacks half-open index ranges into one bool per segment, at least `n`
-/// of them. Ranges that are not well formed, or past the most segments a
-/// file may have, are left out.
-fn from_runs(runs: &[Pair], n: usize) -> Vec<bool> {
-    let ok = |r: &Pair| r.0[0] >= 0 && r.0[0] < r.0[1] && r.0[1] <= MAX_SEGMENTS_PER_FILE as i64;
-    let n = runs
-        .iter()
-        .filter(|r| ok(r))
-        .map(|r| r.0[1] as usize)
-        .fold(n, usize::max);
-    let mut done = vec![false; n];
-    for r in runs.iter().filter(|r| ok(r)) {
-        for d in &mut done[r.0[0] as usize..r.0[1] as usize] {
-            *d = true;
-        }
-    }
-    done
-}
-
 fn all_done(done: &[bool]) -> bool {
     done.iter().all(|d| *d)
 }
 
 impl FileState {
-    /// State for the file at `path` holding the segments `segments_done`
-    /// marks, every one verified against the manifest.
+    /// State for the file at `path` holding the segments marked in `segments_done`.
     pub fn new(path: impl Into<String>, segments_done: Vec<bool>) -> FileState {
         FileState {
             path: path.into(),
@@ -294,13 +101,13 @@ impl FileState {
         }
     }
 
-    /// Whether `c` matched the held bytes before.
+    /// Whether `c` previously matched the held bytes.
     pub fn has_checked(&self, c: &RangeCheck) -> bool {
         let k = c.key();
         self.checked.contains(&k)
     }
 
-    /// How segment `i` was verified, or "" if it is not held.
+    /// Trust mode for held segment `i`, or `""` if not held.
     pub fn trust_of(&self, i: usize) -> &'static str {
         if !self.segments_done.get(i).copied().unwrap_or(false) {
             return "";
@@ -311,10 +118,8 @@ impl FileState {
         }
     }
 
-    /// The sha256 segment `i` must match: the manifest's when it has one,
-    /// else the one recorded in the state when the segment was fetched. ""
-    /// when there is neither; a file of small segments keeps what it
-    /// recorded in a side file (see [`super::Store::segment_sums`]).
+    /// SHA-256 segment `i` must match: the manifest's when present, otherwise
+    /// the hash recorded in state. Small-segment files store hashes in a side file.
     pub fn segment_hash<'a>(&'a self, fm: &'a FileManifest, i: usize) -> &'a str {
         let list = if fm.hashed() {
             &fm.segment_sha256
@@ -324,8 +129,7 @@ impl FileState {
         list.get(i).map(String::as_str).unwrap_or("")
     }
 
-    /// Resizes the per-segment lists to fm's segments, and the use times to
-    /// fm's chunks, keeping what lines up.
+    /// Resizes per-segment lists to `fm`'s segment count and use times to its chunk count.
     fn fit(&mut self, fm: &FileManifest) {
         let n = fm.num_segments();
         self.small = fm.small();
@@ -344,13 +148,12 @@ impl FileState {
         }
     }
 
-    /// When chunk `c` was last fetched or served, in Unix seconds, or 0 if
-    /// never recorded.
+    /// Last fetched or served Unix timestamp for chunk `c`, or 0 if unset.
     pub fn last_used(&self, c: usize) -> i64 {
         self.used.get(c).copied().unwrap_or(0)
     }
 
-    /// Completed bytes, for progress reporting.
+    /// Completed bytes across held segments.
     pub fn bytes_done(&self, fm: &FileManifest) -> i64 {
         runs(&self.segments_done)
             .iter()
@@ -358,8 +161,7 @@ impl FileState {
             .sum()
     }
 
-    /// The contiguous byte ranges that are safe to serve to a peer: runs
-    /// of consecutive verified segments, one range each.
+    /// Contiguous byte ranges safe to serve to peers.
     pub fn ready_ranges(&self, fm: &FileManifest) -> Vec<Range> {
         if self.whole_failed {
             return Vec::new();
@@ -373,8 +175,6 @@ impl FileState {
             .collect()
     }
 
-    /// Records segment `i`'s trust code, keeping state small for files
-    /// whose every segment is TRUST_MANIFEST.
     fn set_trust(&mut self, i: usize, c: u8) {
         if c == T_MANIFEST && self.trust.is_empty() {
             return;
@@ -396,7 +196,7 @@ impl FileState {
         }
     }
 
-    /// Marks segment `i` not held, with its recorded hash and trust.
+    /// Marks segment `i` not held and clears its recorded hash and trust.
     fn unhold(&mut self, i: usize) {
         if let Some(d) = self.segments_done.get_mut(i) {
             *d = false;
@@ -410,7 +210,7 @@ impl FileState {
     }
 }
 
-/// A half-open byte range `[start, end)`.
+/// Half-open byte range `[start, end)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Range {
     /// First byte.
@@ -420,21 +220,20 @@ pub struct Range {
 }
 
 impl Range {
-    /// Whether `[start, end)` is fully inside the range.
+    /// Whether `[start, end)` lies entirely within this range.
     pub fn contains(&self, start: i64, end: i64) -> bool {
         start >= self.start && end <= self.end
     }
 }
 
-/// A per-path lock (see [`RevisionState::lock_file`]).
+/// Per-path lock for [`RevisionState::lock_file`].
 #[derive(Default)]
 struct PathLock {
     held: Mutex<bool>,
     cv: Condvar,
 }
 
-/// Holds a file locked against other checks of its held bytes until it
-/// is dropped.
+/// Guard holding a per-file verification lock until dropped.
 pub struct FileLockGuard {
     lock: Arc<PathLock>,
 }
@@ -446,7 +245,6 @@ impl Drop for FileLockGuard {
     }
 }
 
-/// The fields a RevisionState's mutex guards.
 #[derive(Default)]
 struct Inner {
     files: Vec<FileState>,
@@ -459,7 +257,6 @@ struct Inner {
 }
 
 impl Inner {
-    /// The state of the file at `path`, if any.
     fn find(&mut self, path: &str) -> Option<usize> {
         if let Some(&i) = self.index.get(path) {
             if self.files.get(i).is_some_and(|f| f.path == path) {
@@ -468,7 +265,6 @@ impl Inner {
         } else if self.index.len() == self.files.len() {
             return None;
         }
-        // Files was changed directly: index it again.
         self.index = self
             .files
             .iter()
@@ -489,27 +285,25 @@ impl Inner {
     }
 }
 
-/// What a RevisionState's save lock guards (see [`super::Store::save_state`]).
+/// Coordinates debounced and synchronous state saves for one revision.
 #[derive(Default)]
 pub(crate) struct SaveCtl {
     /// When the last save succeeded.
     pub(crate) last_save: Option<Instant>,
-    /// A save_state_soon save is to come.
+    /// Whether a deferred `save_state_soon` flush is pending.
     pub(crate) flush: bool,
-    /// See [`RevisionState::close`].
+    /// Set by [`RevisionState::close`] before removing the revision.
     pub(crate) closed: bool,
 }
 
-/// The per-file download state for one model revision. Its methods are
-/// safe for concurrent use; a node shares one RevisionState per revision
-/// (behind an `Arc`) between everything that fetches into it.
+/// Thread-safe download state for one model revision.
 pub struct RevisionState {
-    /// The model.
+    /// Model name.
     pub model: String,
-    /// The revision.
+    /// Revision name.
     pub revision: String,
     inner: Mutex<Inner>,
-    /// Serializes saves, so the newest wins.
+    /// Serializes on-disk saves so newer snapshots win.
     pub(crate) save: Mutex<SaveCtl>,
 }
 
@@ -523,31 +317,8 @@ impl std::fmt::Debug for RevisionState {
     }
 }
 
-/// A RevisionState on disk.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct RevisionStateJson {
-    #[serde(default, deserialize_with = "null_default")]
-    pub(crate) model: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub(crate) revision: String,
-    #[serde(
-        default,
-        serialize_with = "nil_if_empty",
-        deserialize_with = "null_default"
-    )]
-    pub(crate) files: Vec<FileState>,
-    #[serde(with = "go_time", default = "go_zero_time")]
-    pub(crate) updated_at: OffsetDateTime,
-    #[serde(
-        default,
-        skip_serializing_if = "String::is_empty",
-        deserialize_with = "null_default"
-    )]
-    pub(crate) last_source: String,
-}
-
 impl RevisionState {
-    /// Empty state for every file in a manifest.
+    /// Creates empty state for every file in `m`.
     pub fn new(m: &Manifest) -> RevisionState {
         let files = m
             .files
@@ -598,13 +369,12 @@ impl RevisionState {
         )
     }
 
-    /// A copy of every file's state.
+    /// Snapshot copy of every file's state.
     pub fn files(&self) -> Vec<FileState> {
         lock(&self.inner).files.clone()
     }
 
-    /// The files' state, to change directly while no one else can see
-    /// this RevisionState.
+    /// Mutable access to the file state list when uniquely owned.
     pub fn files_mut(&mut self) -> &mut Vec<FileState> {
         let inner = self
             .inner
@@ -613,17 +383,17 @@ impl RevisionState {
         &mut inner.files
     }
 
-    /// When the state was last saved (Go's zero time if never).
+    /// Timestamp of the last save (zero time if never saved).
     pub fn updated_at(&self) -> OffsetDateTime {
         lock(&self.inner).updated_at.unwrap_or_else(go_zero_time)
     }
 
-    /// The last source recorded, if any.
+    /// Last source recorded for this revision.
     pub fn last_source(&self) -> String {
         lock(&self.inner).last_source.clone()
     }
 
-    /// Records the last source.
+    /// Updates the last source recorded for this revision.
     pub fn set_last_source(&self, s: impl Into<String>) {
         lock(&self.inner).last_source = s.into();
     }
@@ -634,7 +404,7 @@ impl RevisionState {
         !inner.files.is_empty() && inner.files.iter().all(|f| f.complete)
     }
 
-    /// Sums completed bytes across every file.
+    /// Sums completed bytes across every file in `m`.
     pub fn bytes_done(&self, m: &Manifest) -> i64 {
         let inner = lock(&self.inner);
         inner
@@ -644,8 +414,7 @@ impl RevisionState {
             .sum()
     }
 
-    /// A copy of the state of one file, or empty state if there is none
-    /// yet.
+    /// Copy of one file's state, or empty state if absent.
     pub fn file_state(&self, fm: &FileManifest) -> FileState {
         let mut inner = lock(&self.inner);
         match inner.find(&fm.path) {
@@ -659,9 +428,8 @@ impl RevisionState {
         }
     }
 
-    /// Calls `f` with the state of one file, or empty state if there is
-    /// none yet, without copying it. `f` must not call this
-    /// RevisionState's methods.
+    /// Invokes `f` with a shared reference to `fm`'s state without cloning it.
+    /// `f` must not call methods on this [`RevisionState`].
     pub fn view<R>(&self, fm: &FileManifest, f: impl FnOnce(&FileState) -> R) -> R {
         let mut inner = lock(&self.inner);
         match inner.find(&fm.path) {
@@ -674,8 +442,7 @@ impl RevisionState {
         }
     }
 
-    /// Whether `[start, end)` of fm may be served: every segment it touches
-    /// is held, and the file has not failed its whole-file check.
+    /// Whether `[start, end)` of `fm` is verified and safe to serve.
     pub fn range_ready(&self, fm: &FileManifest, start: i64, end: i64) -> bool {
         if start < 0 || end > fm.size || start >= end {
             return false;
@@ -687,22 +454,26 @@ impl RevisionState {
         })
     }
 
-    /// Replaces (or inserts) the state for a file.
+    /// Replaces or inserts the state for a file, incrementing `lost` if a
+    /// previously complete file transitions to incomplete.
     pub fn set_file_state(&self, fs: FileState) {
         let mut inner = lock(&self.inner);
         inner.generation += 1;
+        let path = fs.path.clone();
+        let was = inner.find(&path).is_some_and(|i| inner.files[i].complete);
+        let now = fs.complete;
         inner.set(fs);
+        if was && !now {
+            *inner.lost.entry(path).or_insert(0) += 1;
+        }
     }
 
-    /// A number that changes whenever what this holds may have: a caller
-    /// can keep what it worked out from it until it does.
-    /// Go's `Gen`.
+    /// Monotonic counter incremented on every state mutation.
     pub fn generation(&self) -> u64 {
         lock(&self.inner).generation
     }
 
-    /// Applies `f` to fm's state, created and fitted to fm's segments,
-    /// atomically.
+    /// Atomically updates `fm`'s state after fitting it to `fm`.
     pub(crate) fn update(&self, fm: &FileManifest, f: impl FnOnce(&mut FileState)) {
         let mut inner = lock(&self.inner);
         inner.generation += 1;
@@ -729,9 +500,8 @@ impl RevisionState {
         }
     }
 
-    /// Whether fm is complete and not whole_failed, and how many times it
-    /// has stopped being complete: the same count before and after a read
-    /// of its bytes means none was found bad, and fetched again, meanwhile.
+    /// Returns whether `fm` is complete (and not `whole_failed`) together with
+    /// the count of times it has transitioned from complete to incomplete.
     pub fn whole(&self, fm: &FileManifest) -> (bool, u64) {
         let mut inner = lock(&self.inner);
         let ok = inner
@@ -740,8 +510,7 @@ impl RevisionState {
         (ok, inner.lost.get(&fm.path).copied().unwrap_or(0))
     }
 
-    /// How held segment `i` of fm was verified, or "" if it is not held,
-    /// without copying the file's state.
+    /// Trust mode for segment `i` of `fm`, or `""` if not held.
     pub fn segment_trust(&self, fm: &FileManifest, i: usize) -> &'static str {
         let mut inner = lock(&self.inner);
         match inner.find(&fm.path) {
@@ -750,16 +519,12 @@ impl RevisionState {
         }
     }
 
-    /// Records that fm failed its whole-file check with every segment
-    /// still held.
+    /// Marks `fm` as having failed its whole-file check while every segment is held.
     pub fn set_whole_failed(&self, fm: &FileManifest) {
         self.update(fm, |fs| fs.whole_failed = all_done(&fs.segments_done));
     }
 
-    /// Records segment `i` of fm as held, verified by `trust`. `sum` is its
-    /// sha256; it is kept in the state only for a file of 64 MiB segments
-    /// whose manifest entry has no segment hashes. A file of smaller
-    /// segments keeps it in a side file, which the caller writes first.
+    /// Marks segment `i` of `fm` as held and verified with `trust` and optional `sum`.
     pub fn mark_segment(&self, fm: &FileManifest, i: usize, sum: &str, trust: &str) {
         let now = unix_now();
         self.update(fm, |fs| {
@@ -769,8 +534,6 @@ impl RevisionState {
             *d = true;
             fs.touch(fm, fm.chunk_of(i), now);
             if !fm.hashed() && !fm.small() {
-                // Kept whatever the trust: it is all a later copier or a
-                // re-verify has to check this segment against.
                 if fs.segment_sha256.is_empty() {
                     fs.segment_sha256 = vec![String::new(); fs.segments_done.len()];
                 }
@@ -780,9 +543,7 @@ impl RevisionState {
         });
     }
 
-    /// Records segments `first` to `last` of fm as used now, as when they
-    /// are served. The time is kept in memory until the state is next
-    /// saved.
+    /// Records segments `first..=last` of `fm` as recently used.
     pub fn touch(&self, fm: &FileManifest, first: usize, last: usize) {
         let now = unix_now();
         let n = fm.num_segments();
@@ -800,10 +561,8 @@ impl RevisionState {
         });
     }
 
-    /// Locks the file at `path` against other checks of its held bytes: a
-    /// whole-file check and a consumer checksum check of the same file must
-    /// not interleave. It stays locked until the guard is dropped. Blocks;
-    /// not for async code.
+    /// Acquires a blocking per-file lock serializing whole-file and consumer
+    /// checksum verifications on `path`.
     pub fn lock_file(&self, path: &str) -> FileLockGuard {
         let l = {
             let mut inner = lock(&self.inner);
@@ -821,7 +580,7 @@ impl RevisionState {
         FileLockGuard { lock: l }
     }
 
-    /// Records that `c` matched the held bytes of fm.
+    /// Records that consumer checksum `c` matched the held bytes of `fm`.
     pub fn add_checked(&self, fm: &FileManifest, c: &RangeCheck) {
         self.update(fm, |fs| {
             if !fs.has_checked(c) {
@@ -830,8 +589,8 @@ impl RevisionState {
         });
     }
 
-    /// Records segment `i` of fm as not held, and the file as not complete.
-    /// Checks that matched are forgotten, as the bytes will change.
+    /// Drops segment `i` of `fm` due to verification failure and clears all
+    /// cached consumer checks for the file.
     pub fn drop_segment(&self, fm: &FileManifest, i: usize) {
         self.update(fm, |fs| {
             fs.complete = false;
@@ -841,14 +600,12 @@ impl RevisionState {
         });
     }
 
-    /// Records segment `i` of fm as not held because eviction removed it,
-    /// not because it was bad: only the checks that cover it are forgotten.
+    /// Evicts segment `i` of `fm`, dropping only consumer checks overlapping it.
     pub fn evict_segment(&self, fm: &FileManifest, i: usize) {
         self.evict_segments(fm, &[[i, i + 1]]);
     }
 
-    /// [`RevisionState::evict_segment`] for each segment of `runs`,
-    /// half-open index ranges, at once.
+    /// Evicts every segment in `runs`, dropping overlapping consumer checks.
     pub fn evict_segments(&self, fm: &FileManifest, runs: &[[usize; 2]]) {
         self.update(fm, |fs| {
             let mut gone = Vec::new();
@@ -873,7 +630,7 @@ impl RevisionState {
         });
     }
 
-    /// Records how held segment `i` of fm was verified.
+    /// Updates the trust mode of held segment `i` of `fm`.
     pub fn set_trust(&self, fm: &FileManifest, i: usize, trust: &str) {
         self.update(fm, |fs| {
             if fs.segments_done.get(i).copied().unwrap_or(false) {
@@ -882,12 +639,7 @@ impl RevisionState {
         });
     }
 
-    /// Marks fm complete: every segment held, and the whole file checked.
-    ///
-    /// A file whose manifest entry has no segment hashes was verified
-    /// against the origin's whole-file sha256 by then, so its segments'
-    /// trust becomes TRUST_MANIFEST. Returns false, changing nothing, if a
-    /// segment was dropped since the caller looked.
+    /// Marks `fm` complete if every segment is still held; returns false otherwise.
     pub fn set_complete(&self, fm: &FileManifest) -> bool {
         let mut ok = false;
         self.update(fm, |fs| {
@@ -897,20 +649,19 @@ impl RevisionState {
             ok = true;
             fs.complete = true;
             if !fm.hashed() && !fm.sha256.is_empty() {
-                fs.trust = Vec::new(); // every entry TRUST_MANIFEST
+                fs.trust = Vec::new();
             }
         });
         ok
     }
 
-    /// A copy to save, stamped now, and whether any file has small
-    /// segments.
+    /// Stamps `updated_at` with now and returns an on-disk snapshot.
     pub(crate) fn snapshot(&self) -> (RevisionStateJson, bool) {
         lock(&self.inner).updated_at = Some(OffsetDateTime::now_utc());
         self.json_copy()
     }
 
-    /// A copy as it is saved, and whether any file has small segments.
+    /// Returns an on-disk snapshot without modifying `updated_at`.
     pub(crate) fn json_copy(&self) -> (RevisionStateJson, bool) {
         let inner = lock(&self.inner);
         let small = inner.files.iter().any(|f| f.small);
@@ -924,8 +675,7 @@ impl RevisionState {
         (snap, small)
     }
 
-    /// Fits each file's state to its manifest entry (see `fit`), as when
-    /// loaded.
+    /// Fits each file's state to its corresponding manifest entry.
     pub(crate) fn fit_to(&mut self, m: &Manifest) {
         for fs in self.files_mut() {
             if let Some(fm) = m.find(&fs.path) {
@@ -934,9 +684,8 @@ impl RevisionState {
         }
     }
 
-    /// Stops the state being saved again: a save `save_state_soon` has put
-    /// off is dropped, and later saves do nothing. Its revision is about
-    /// to be removed from the store.
+    /// Cancels any pending deferred save and disables future saves for this
+    /// revision prior to removal.
     pub fn close(&self) {
         let mut ctl = lock(&self.save);
         ctl.closed = true;
@@ -944,14 +693,18 @@ impl RevisionState {
     }
 }
 
-/// Reads the offset and length of a check key, `"offset+length=..."`, as
-/// Go's `fmt.Sscanf(k, "%d+%d=", ...)`.
+/// Parses and validates the byte range of a check key `"offset+length=..."`.
 fn parse_check_key(k: &str) -> Option<RangeCheck> {
     let (off, rest) = k.split_once('+')?;
     let (n, _) = rest.split_once('=')?;
+    let offset: i64 = off.parse().ok()?;
+    let length: i64 = n.parse().ok()?;
+    if offset < 0 || length <= 0 || offset.checked_add(length).is_none() {
+        return None;
+    }
     Some(RangeCheck {
-        offset: off.parse().ok()?,
-        length: n.parse().ok()?,
+        offset,
+        length,
         xxh64: 0,
     })
 }

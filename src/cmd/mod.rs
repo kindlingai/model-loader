@@ -1,6 +1,4 @@
-//! Private modules of the `model-loader` binary (Go `cmd/model-loader`).
+//! Private CLI modules for the `model-loader` binary.
 
-pub mod flag;
-pub mod gofmt;
-pub mod gonet;
 pub mod local;
+pub mod net;

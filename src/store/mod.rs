@@ -1,8 +1,7 @@
-//! Port of the Go package `internal/store`: the local on-disk content
-//! store. The materialized file tree a node holds, the manifests describing
-//! what each model/revision should contain, and the per-file download state
-//! needed to resume and to safely serve partially-downloaded files to
-//! peers.
+//! Local on-disk content store: materialized model files, manifests, per-file
+//! download state, and side-file segment hashes.
+//!
+//! Layout under `<root>`:
 //!
 //! ```text
 //! <root>/manifests/<model>/<revision>.json
@@ -10,11 +9,6 @@
 //! <root>/state/<model>/<revision>.json
 //! <root>/hashes/<model>/<revision>.d/<relative-path>.sha256
 //! ```
-//!
-//! The models tree holds the materialized files consumers read directly;
-//! manifests and state are small JSON side files. What a consumer may rely
-//! on in all three is the store contract in docs/design.md. This file is
-//! the port of `store.go`.
 
 mod checks;
 mod disk;
@@ -54,46 +48,186 @@ pub use state::{
 };
 pub use uncache::uncache;
 
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use json::RevisionStateJson;
 use manifest::{hash_buf, marshal_json_atomic, unmarshal_json_file, write_json_atomic};
 use osx::{Flags, lock};
-use state::{RevisionStateJson, SaveCtl};
+use state::SaveCtl;
 
-/// The size of a sha256, in bytes.
+/// Size of a SHA-256 digest in bytes.
 pub const SHA256_SIZE: usize = 32;
 
-/// The local on-disk content store rooted at a directory. Cheap to clone:
-/// clones share the record of failed state saves.
+/// Local content store rooted at a directory. Cloning is cheap and shares
+/// failed-save tracking across handles.
 #[derive(Clone, Debug)]
 pub struct Store {
     root: Arc<str>,
     /// State paths whose last save failed.
     unsaved: Arc<Mutex<HashSet<String>>>,
+    #[cfg(test)]
+    fail_state_write: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// How often [`Store::save_state_soon`] writes a revision's state.
+/// Coalescing interval for [`Store::save_state_soon`].
 pub const STATE_SAVE_EVERY: Duration = Duration::from_secs(1);
 
+struct FlushEntry {
+    due: Instant,
+    seq: u64,
+    store: Store,
+    rs: Arc<RevisionState>,
+}
+
+struct PendingFlush(FlushEntry);
+
+impl PartialEq for PendingFlush {
+    fn eq(&self, other: &Self) -> bool {
+        (self.0.due, self.0.seq) == (other.0.due, other.0.seq)
+    }
+}
+
+impl Eq for PendingFlush {}
+
+impl PartialOrd for PendingFlush {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingFlush {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order so BinaryHeap pops the earliest deadline first.
+        (other.0.due, other.0.seq).cmp(&(self.0.due, self.0.seq))
+    }
+}
+
+/// Single shared background flusher thread for deferred [`Store::save_state_soon`]
+/// writes across all revisions.
+struct StateFlusher {
+    queue: Mutex<(BinaryHeap<PendingFlush>, u64)>,
+    cv: Condvar,
+}
+
+impl StateFlusher {
+    fn global() -> &'static StateFlusher {
+        static FLUSHER: OnceLock<StateFlusher> = OnceLock::new();
+        FLUSHER.get_or_init(|| StateFlusher {
+            queue: Mutex::new((BinaryHeap::new(), 0)),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn ensure_started(&'static self) -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("store-flush".into())
+                .spawn(move || self.run())
+                .is_ok()
+        })
+    }
+
+    fn schedule(&'static self, due: Instant, store: Store, rs: Arc<RevisionState>) -> bool {
+        if !self.ensure_started() {
+            return false;
+        }
+        let mut q = lock(&self.queue);
+        let seq = q.1;
+        q.1 = seq.wrapping_add(1);
+        q.0.push(PendingFlush(FlushEntry {
+            due,
+            seq,
+            store,
+            rs,
+        }));
+        self.cv.notify_one();
+        true
+    }
+
+    fn run(&self) {
+        let mut q = lock(&self.queue);
+        loop {
+            let Some(next) = q.0.peek() else {
+                q = self
+                    .cv
+                    .wait(q)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
+            };
+            let now = Instant::now();
+            if now < next.0.due {
+                let wait = next.0.due - now;
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(q, wait)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q = guard;
+                continue;
+            }
+            let Some(PendingFlush(entry)) = q.0.pop() else {
+                continue;
+            };
+            drop(q);
+            let mut ctl = lock(&entry.rs.save);
+            if ctl.flush && !ctl.closed {
+                ctl.flush = false;
+                let _ = entry.store.save_locked(&entry.rs, &mut ctl);
+            }
+            drop(ctl);
+            q = lock(&self.queue);
+        }
+    }
+}
+
+fn valid_rel_segments(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.ends_with('/')
+        && !p.contains(['\\', '\0'])
+        && p.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && osx::clean(p) == p
+}
+
 impl Store {
-    /// Prepares a store rooted at `dir`, creating it if necessary.
+    /// Reports whether `model` is a safe single path segment for a model name.
+    pub fn valid_model(model: &str) -> bool {
+        !model.is_empty() && model != "." && model != ".." && !model.contains(['/', '\\', '\0'])
+    }
+
+    /// Reports whether `revision` is a clean relative slash-separated revision
+    /// identifier (allowing nested refs like `refs/pr/1`).
+    pub fn valid_revision(revision: &str) -> bool {
+        valid_rel_segments(revision)
+    }
+
+    /// Reports whether `rel_path` is a clean relative file path inside a revision.
+    pub fn valid_rel_path(rel_path: &str) -> bool {
+        valid_rel_segments(rel_path)
+    }
+
+    /// Prepares a store rooted at `dir`, creating required subdirectories if needed.
     pub fn open(dir: impl AsRef<Path>) -> io::Result<Store> {
-        let root = dir.as_ref().to_string_lossy().into_owned();
+        let root = osx::clean(&dir.as_ref().to_string_lossy());
         for sub in ["manifests", "models", "state"] {
             osx::mkdir_all(&osx::join(&[&root, sub])).map_err(|e| osx::wrap("open store", e))?;
         }
         Ok(Store {
             root: root.into(),
             unsaved: Arc::default(),
+            #[cfg(test)]
+            fail_state_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -101,87 +235,153 @@ impl Store {
         &self.root
     }
 
-    pub(crate) fn manifest_path(&self, model: &str, revision: &str) -> String {
-        osx::join(&[&self.root, "manifests", model, &format!("{revision}.json")])
+    fn checked_subpath(&self, sub: &str, parts: &[&str]) -> io::Result<String> {
+        let sub_root = osx::join(&[&self.root, sub]);
+        let mut elems = Vec::with_capacity(parts.len() + 2);
+        elems.push(self.root.as_ref());
+        elems.push(sub);
+        elems.extend_from_slice(parts);
+        let joined = osx::join(&elems);
+        let prefix = if sub_root == "/" {
+            "/".to_string()
+        } else {
+            format!("{sub_root}/")
+        };
+        if !joined.starts_with(&prefix) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("store path escapes {sub_root}: {}", osx::quote(&joined)),
+            ));
+        }
+        Ok(joined)
     }
 
+    fn check_model_rev(model: &str, revision: &str) -> io::Result<()> {
+        if !Self::valid_model(model) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid model name {}", osx::quote(model)),
+            ));
+        }
+        if !Self::valid_revision(revision) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid revision {}", osx::quote(revision)),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checked_manifest_path(&self, model: &str, revision: &str) -> io::Result<String> {
+        Self::check_model_rev(model, revision)?;
+        let rev_file = format!("{revision}.json");
+        self.checked_subpath("manifests", &[model, &rev_file])
+    }
+
+    pub(crate) fn checked_state_path(&self, model: &str, revision: &str) -> io::Result<String> {
+        Self::check_model_rev(model, revision)?;
+        let rev_file = format!("{revision}.json");
+        self.checked_subpath("state", &[model, &rev_file])
+    }
+
+    #[cfg(test)]
     pub(crate) fn state_path(&self, model: &str, revision: &str) -> String {
-        osx::join(&[&self.root, "state", model, &format!("{revision}.json")])
+        self.checked_state_path(model, revision).unwrap_or_default()
     }
 
-    /// Where a revision's segment hash side files are (see
-    /// [`Store::write_segment_hashes`]). The ".d" keeps a revision with a
-    /// slash in its name ("refs/pr/1") apart from the files of another
-    /// ("refs").
-    pub(crate) fn hashes_dir(&self, model: &str, revision: &str) -> String {
-        osx::join(&[&self.root, "hashes", model, &format!("{revision}.d")])
+    pub(crate) fn checked_hashes_path(
+        &self,
+        model: &str,
+        revision: &str,
+        rel_path: &str,
+    ) -> io::Result<String> {
+        Self::check_model_rev(model, revision)?;
+        if !Self::valid_rel_path(rel_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid file path {}", osx::quote(rel_path)),
+            ));
+        }
+        let rev_dir = format!("{revision}.d");
+        let hash_file = format!("{rel_path}.sha256");
+        self.checked_subpath("hashes", &[model, &rev_dir, &hash_file])
     }
 
-    pub(crate) fn hashes_path(&self, model: &str, revision: &str, rel_path: &str) -> String {
-        osx::join(&[
-            &self.hashes_dir(model, revision),
-            &format!("{rel_path}.sha256"),
-        ])
+    fn checked_model_dir(&self, model: &str, revision: &str) -> io::Result<String> {
+        Self::check_model_rev(model, revision)?;
+        self.checked_subpath("models", &[model, revision])
     }
 
-    fn model_dir_str(&self, model: &str, revision: &str) -> String {
-        osx::join(&[&self.root, "models", model, revision])
+    pub(crate) fn checked_file_path(
+        &self,
+        model: &str,
+        revision: &str,
+        rel_path: &str,
+    ) -> io::Result<String> {
+        Self::check_model_rev(model, revision)?;
+        if !Self::valid_rel_path(rel_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid file path {}", osx::quote(rel_path)),
+            ));
+        }
+        self.checked_subpath("models", &[model, revision, rel_path])
     }
 
-    pub(crate) fn file_path_str(&self, model: &str, revision: &str, rel_path: &str) -> String {
-        osx::join(&[&self.model_dir_str(model, revision), rel_path])
-    }
-
-    /// The directory the store is rooted at.
+    /// Root directory of the store.
     pub fn dir(&self) -> &Path {
         Path::new(&*self.root)
     }
 
-    /// The directory a revision's files are materialized under.
+    /// Directory where a revision's files are materialized. Returns an empty
+    /// path if `model` or `revision` fails validation.
     pub fn model_dir(&self, model: &str, revision: &str) -> PathBuf {
-        self.model_dir_str(model, revision).into()
+        self.checked_model_dir(model, revision)
+            .map(PathBuf::from)
+            .unwrap_or_default()
     }
 
-    /// The on-disk path of one file within a revision.
+    /// On-disk path of one file within a revision. Returns an empty path if
+    /// `model`, `revision`, or `rel_path` fails validation.
     pub fn file_path(&self, model: &str, revision: &str, rel_path: &str) -> PathBuf {
-        self.file_path_str(model, revision, rel_path).into()
+        self.checked_file_path(model, revision, rel_path)
+            .map(PathBuf::from)
+            .unwrap_or_default()
     }
 
-    /// Writes a manifest, replacing any existing one atomically.
+    /// Durably writes a manifest, atomically replacing any previous version.
     pub fn save_manifest(&self, m: &Manifest) -> io::Result<()> {
-        let path = self.manifest_path(&m.model, &m.revision);
+        let path = self.checked_manifest_path(&m.model, &m.revision)?;
         osx::mkdir_all(&osx::dir_of(&path))?;
         marshal_json_atomic(&path, m)
     }
 
-    /// Reads a previously saved manifest. An error of kind `NotFound` means
-    /// there is none.
+    /// Reads a previously saved manifest (`ErrorKind::NotFound` if absent).
     pub fn load_manifest(&self, model: &str, revision: &str) -> io::Result<Manifest> {
-        unmarshal_json_file(&self.manifest_path(model, revision))
+        let path = self.checked_manifest_path(model, revision)?;
+        unmarshal_json_file(&path)
     }
 
-    /// Whether a manifest has been saved for this revision.
+    /// Whether a manifest exists on disk for this revision.
     pub fn has_manifest(&self, model: &str, revision: &str) -> bool {
-        std::fs::metadata(self.manifest_path(model, revision)).is_ok()
+        let Ok(path) = self.checked_manifest_path(model, revision) else {
+            return false;
+        };
+        std::fs::metadata(path).is_ok()
     }
 
-    /// Writes revision state, replacing any existing one atomically.
+    /// Durably writes revision state, replacing any existing file atomically.
     ///
-    /// If it fails, [`Store::state_saved`] reports false for the revision
-    /// until a save succeeds: what is on disk may still mark held bytes
-    /// this node found bad, and must not be served. The old file is removed
-    /// then, so a consumer reading the store does not use those bytes
-    /// either; a missing state file marks nothing held.
+    /// On failure, [`Store::state_saved`] reports false until a later save
+    /// succeeds, and any stale state file on disk is removed so consumers do
+    /// not observe previously held bad segments.
     pub fn save_state(&self, rs: &RevisionState) -> io::Result<()> {
         let mut ctl = lock(&rs.save);
         self.save_locked(rs, &mut ctl)
     }
 
-    /// Saves `rs` as [`Store::save_state`] does, unless it was saved less
-    /// than a second ago and the last save succeeded: then a save is put off
-    /// until the second is up. Until the next save the state on disk holds
-    /// less than `rs`, never more. The caller saves with `save_state` when
-    /// it is done.
+    /// Debounced variant of [`Store::save_state`] that coalesces saves within
+    /// [`STATE_SAVE_EVERY`] onto a single shared flusher thread.
     pub fn save_state_soon(&self, rs: &Arc<RevisionState>) -> io::Result<()> {
         let mut ctl = lock(&rs.save);
         let since = ctl.last_save.map(|t| t.elapsed());
@@ -189,43 +389,42 @@ impl Store {
             && since < STATE_SAVE_EVERY
             && self.state_saved(&rs.model, &rs.revision)
         {
-            // Saved just now: save again once the second is up, so what was
-            // marked held since reaches the disk without another caller.
             if !ctl.flush && !ctl.closed {
-                let wait = STATE_SAVE_EVERY - since;
-                let (st, rs2) = (self.clone(), Arc::clone(rs));
-                let spawned = std::thread::Builder::new()
-                    .name("store-flush".into())
-                    .spawn(move || {
-                        std::thread::sleep(wait);
-                        let mut ctl = lock(&rs2.save);
-                        if ctl.flush && !ctl.closed {
-                            ctl.flush = false;
-                            let _ = st.save_locked(&rs2, &mut ctl);
-                        }
-                    });
-                if spawned.is_err() {
+                let due = Instant::now() + (STATE_SAVE_EVERY - since);
+                if StateFlusher::global().schedule(due, self.clone(), Arc::clone(rs)) {
+                    ctl.flush = true;
+                } else {
                     return self.save_locked(rs, &mut ctl);
                 }
-                ctl.flush = true;
             }
             return Ok(());
         }
         self.save_locked(rs, &mut ctl)
     }
 
-    /// [`Store::save_state`], with rs's save lock held.
     fn save_locked(&self, rs: &RevisionState, ctl: &mut SaveCtl) -> io::Result<()> {
         if ctl.closed {
             return Ok(());
         }
+        // An explicit or flushed save supersedes any previously scheduled flush.
+        ctl.flush = false;
         let (snap, small): (RevisionStateJson, bool) = rs.snapshot();
-        let path = self.state_path(&snap.model, &snap.revision);
-        // Compact when there may be many held ranges.
+        let path = self.checked_state_path(&snap.model, &snap.revision)?;
+        #[cfg(test)]
+        let mut res = if self
+            .fail_state_write
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Err(osx::other("injected state write failure"))
+        } else {
+            osx::mkdir_all(&osx::dir_of(&path))
+                .and_then(|()| write_json_atomic(&path, &snap, !small))
+        };
+        #[cfg(not(test))]
         let mut res = osx::mkdir_all(&osx::dir_of(&path))
             .and_then(|()| write_json_atomic(&path, &snap, !small));
         match &res {
-            Ok(()) => ctl.last_save = Some(std::time::Instant::now()),
+            Ok(()) => ctl.last_save = Some(Instant::now()),
             Err(e) => {
                 if let Err(rm) = osx::remove_if_exists(&path) {
                     res = Err(io::Error::new(
@@ -244,32 +443,31 @@ impl Store {
         res
     }
 
-    /// Whether the last save of the revision's state, if any, succeeded.
+    /// Whether the most recent save of the revision's state succeeded.
     pub fn state_saved(&self, model: &str, revision: &str) -> bool {
-        !lock(&self.unsaved).contains(&self.state_path(model, revision))
+        let Ok(path) = self.checked_state_path(model, revision) else {
+            return false;
+        };
+        !lock(&self.unsaved).contains(&path)
     }
 
-    /// Reads previously saved revision state, or returns fresh empty state
-    /// from the manifest if none has been saved yet.
+    /// Reads previously saved revision state, or returns fresh empty state if
+    /// none has been saved yet.
     pub fn load_state(&self, m: &Manifest) -> io::Result<RevisionState> {
-        let j: RevisionStateJson =
-            match unmarshal_json_file(&self.state_path(&m.model, &m.revision)) {
-                Ok(j) => j,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RevisionState::new(m)),
-                Err(e) => return Err(e),
-            };
+        let path = self.checked_state_path(&m.model, &m.revision)?;
+        let j: RevisionStateJson = match unmarshal_json_file(&path) {
+            Ok(j) => j,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RevisionState::new(m)),
+            Err(e) => return Err(e),
+        };
         let mut rs = RevisionState::from_json(j);
-        // Each file's segments as m has them: a file of small segments lists
-        // only what it holds.
         rs.fit_to(m);
         Ok(rs)
     }
 
-    /// Records the sha256 of segments `first`, `first+1`, ... of fm, a file
-    /// of small segments, in its side file
-    /// `<store>/hashes/<model>/<revision>.d/<path>.sha256`: 32 bytes per
-    /// segment at its index, zero for one not recorded. They are synced
-    /// before it returns, so the segments may be marked held then.
+    /// Records SHA-256 digests for segments `first..first+sums.len()` of a
+    /// small-segment file in its side file and syncs both file data and, on
+    /// creation, its parent directory.
     pub fn write_segment_hashes(
         &self,
         model: &str,
@@ -281,24 +479,54 @@ impl Store {
         if sums.is_empty() {
             return Ok(());
         }
-        let path = self.hashes_path(model, revision, &fm.path);
-        osx::mkdir_all(&osx::dir_of(&path))?;
-        let fl = Flags {
-            read: true,
-            write: true,
-            create: true,
-            nofollow: true,
-            ..Flags::default()
+        let path = self.checked_hashes_path(model, revision, &fm.path)?;
+        let dir = osx::dir_of(&path);
+        osx::mkdir_all(&dir)?;
+        let mut created = false;
+        let f = match osx::open_file(
+            &path,
+            Flags {
+                read: true,
+                write: true,
+                nofollow: true,
+                ..Flags::default()
+            },
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                created = true;
+                osx::open_file(
+                    &path,
+                    Flags {
+                        read: true,
+                        write: true,
+                        create: true,
+                        nofollow: true,
+                        ..Flags::default()
+                    },
+                )?
+            }
+            Err(e) => return Err(e),
         };
-        let f = osx::open_file(&path, fl)?;
+        let md = f.metadata().map_err(|e| osx::path_err("stat", &path, e))?;
+        if !md.file_type().is_file() {
+            return Err(osx::other(format!("{path}: not a regular file")));
+        }
+        let off = first
+            .checked_mul(SHA256_SIZE)
+            .ok_or_else(|| osx::other(format!("{path}: segment index overflow")))?;
         let buf: Vec<u8> = sums.concat();
-        f.write_all_at(&buf, (first * SHA256_SIZE) as u64)
+        f.write_all_at(&buf, off as u64)
             .map_err(|e| osx::path_err("write", &path, e))?;
-        f.sync_all().map_err(|e| osx::path_err("sync", &path, e))
+        f.sync_all().map_err(|e| osx::path_err("sync", &path, e))?;
+        if created {
+            osx::sync_dir(&dir)?;
+        }
+        Ok(())
     }
 
-    /// The sha256 [`Store::write_segment_hashes`] recorded for segments
-    /// `first` to `first+n-1` of fm, in hex; "" for one not recorded.
+    /// Reads side-file SHA-256 hashes for segments `first..first+n` in hex;
+    /// returns `""` for unrecorded entries.
     pub fn segment_sums(
         &self,
         model: &str,
@@ -308,11 +536,20 @@ impl Store {
         n: usize,
     ) -> Vec<String> {
         let mut out = vec![String::new(); n];
-        let Ok(f) = osx::open_read(&self.hashes_path(model, revision, &fm.path)) else {
+        let Ok(path) = self.checked_hashes_path(model, revision, &fm.path) else {
             return out;
         };
-        let mut buf = vec![0u8; n * SHA256_SIZE];
-        let (got, _) = osx::read_full_at(&f, &mut buf, (first * SHA256_SIZE) as u64);
+        let Ok(f) = osx::open_read(&path) else {
+            return out;
+        };
+        let Some(off) = first.checked_mul(SHA256_SIZE) else {
+            return out;
+        };
+        let Some(len) = n.checked_mul(SHA256_SIZE) else {
+            return out;
+        };
+        let mut buf = vec![0u8; len];
+        let (got, _) = osx::read_full_at(&f, &mut buf, off as u64);
         for (i, o) in out.iter_mut().enumerate() {
             if (i + 1) * SHA256_SIZE > got {
                 break;
@@ -325,9 +562,8 @@ impl Store {
         out
     }
 
-    /// The sha256 segment `i` of fm must match: the manifest's, the one in
-    /// its state, or, for a file of small segments, the one in its side
-    /// file. "" if none is known.
+    /// Returns the SHA-256 that segment `i` of `fm` must match, checking
+    /// manifest, state, and side file in order.
     pub fn segment_hash_of(
         &self,
         model: &str,
@@ -346,36 +582,33 @@ impl Store {
         String::new()
     }
 
-    /// Makes sure the destination file for fm exists (creating parent
-    /// directories and an empty file if needed) and is at least its final
-    /// size, so writes at any offset (resuming a range fetch) are valid.
+    /// Ensures the destination file for `fm` exists as a regular file (refusing
+    /// symlinks) and is extended to at least `fm.size`.
     pub fn ensure_file(&self, model: &str, revision: &str, fm: &FileManifest) -> io::Result<File> {
-        let path = self.file_path_str(model, revision, &fm.path);
+        let path = self.checked_file_path(model, revision, &fm.path)?;
         osx::mkdir_all(&osx::dir_of(&path))?;
         let fl = Flags {
             read: true,
             write: true,
             create: true,
+            nofollow: true,
             ..Flags::default()
         };
         let f = osx::open_file(&path, fl)?;
-        let size = f
-            .metadata()
-            .map_err(|e| osx::path_err("stat", &path, e))?
-            .len();
-        if (size as i64) < fm.size {
+        let md = f.metadata().map_err(|e| osx::path_err("stat", &path, e))?;
+        if !md.file_type().is_file() {
+            return Err(osx::other(format!("{path}: not a regular file")));
+        }
+        if (md.len() as i64) < fm.size {
             f.set_len(fm.size as u64)
                 .map_err(|e| osx::path_err("truncate", &path, e))?;
         }
         Ok(f)
     }
 
-    /// Writes the file at `path` of `from`, `fm.size` bytes, into fm's place
-    /// in model@revision, a segment at a time, syncing each and dropping it
-    /// from page cache, and reports the bytes copied so far to `progress`.
-    /// On Linux the copy is `copy_file_range`, so a filesystem that can
-    /// clone blocks shares them copy-on-write. What the destination held
-    /// before is written over, and it is cut to `fm.size`.
+    /// Copies `path` of `from` (`fm.size` bytes) into `fm`'s location in
+    /// `model@revision`, syncing and dropping page cache per segment and
+    /// syncing the final size.
     #[allow(clippy::too_many_arguments)]
     pub fn copy_file(
         &self,
@@ -387,7 +620,7 @@ impl Store {
         path: &str,
         progress: &mut dyn FnMut(i64),
     ) -> io::Result<()> {
-        let src_path = self.file_path_str(&from.model, &from.revision, path);
+        let src_path = self.checked_file_path(&from.model, &from.revision, path)?;
         let src = osx::open_file(
             &src_path,
             Flags {
@@ -404,9 +637,8 @@ impl Store {
                 )));
             }
         }
-        let dst_path = self.file_path_str(model, revision, &fm.path);
+        let dst_path = self.checked_file_path(model, revision, &fm.path)?;
         osx::mkdir_all(&osx::dir_of(&dst_path))?;
-        // Write-only, as a download from the origin writes.
         let dst = osx::open_file(
             &dst_path,
             Flags {
@@ -416,6 +648,12 @@ impl Store {
                 ..Flags::default()
             },
         )?;
+        let dst_md = dst
+            .metadata()
+            .map_err(|e| osx::path_err("stat", &dst_path, e))?;
+        if !dst_md.file_type().is_file() {
+            return Err(osx::other(format!("{dst_path}: not a regular file")));
+        }
         let mut off = 0i64;
         while off < fm.size {
             if cancel.is_cancelled() {
@@ -439,15 +677,14 @@ impl Store {
             off += n;
             progress(off);
         }
-        // It may have been longer.
         dst.set_len(fm.size as u64)
-            .map_err(|e| osx::path_err("truncate", &dst_path, e))
+            .map_err(|e| osx::path_err("truncate", &dst_path, e))?;
+        dst.sync_all()
+            .map_err(|e| osx::wrap("sync", osx::path_err("sync", &dst_path, e)))
     }
 
-    /// Writes the side file of the file at `path` of `from` (see
-    /// [`Store::write_segment_hashes`]) as fm's in model@revision: the two
-    /// files hold the same bytes in segments of the same size. It is synced
-    /// before it returns.
+    /// Durably copies the side-file segment hashes of `path` in `from` to
+    /// `fm`'s side file in `model@revision` via atomic temp+sync+rename+dir-sync.
     pub fn copy_segment_hashes(
         &self,
         model: &str,
@@ -456,48 +693,37 @@ impl Store {
         from: &RevisionRef,
         path: &str,
     ) -> io::Result<()> {
-        let src_path = self.hashes_path(&from.model, &from.revision, path);
+        let src_path = self.checked_hashes_path(&from.model, &from.revision, path)?;
         let mut src = osx::open_read(&src_path)?;
-        let dst_path = self.hashes_path(model, revision, &fm.path);
+        let md = src
+            .metadata()
+            .map_err(|e| osx::path_err("stat", &src_path, e))?;
+        if !md.file_type().is_file() {
+            return Err(osx::other(format!("{src_path}: not a regular file")));
+        }
+        let dst_path = self.checked_hashes_path(model, revision, &fm.path)?;
         osx::mkdir_all(&osx::dir_of(&dst_path))?;
-        let fl = Flags {
-            write: true,
-            create: true,
-            truncate: true,
-            nofollow: true,
-            ..Flags::default()
-        };
-        let mut dst = osx::open_file(&dst_path, fl)?;
-        io::copy(&mut src, &mut dst).map_err(|e| osx::path_err("copy", &dst_path, e))?;
-        dst.sync_all()
-            .map_err(|e| osx::path_err("sync", &dst_path, e))
+        osx::write_atomic_reader(&dst_path, &mut src)
     }
 
-    /// Hashes every segment `rs` records as done against the sha256 it must
-    /// match (see [`FileState::segment_hash`]), and marks any that no longer
-    /// match (or whose file is gone or cannot be opened) as not done, along
-    /// with its file's completeness, so the next fetch gets it again. A
-    /// file that is not exactly its manifest size is put back to that size
-    /// and is no longer complete. It saves `rs`, even when it fails part
-    /// way, so nothing it found bad stays marked held, and returns how many
-    /// segments it dropped, with any error.
+    /// Re-hashes every held segment of `m` recorded in `rs`, dropping any that
+    /// no longer match or whose backing file is missing/corrupt, restores file
+    /// sizes to manifest sizes, saves `rs`, and returns `(dropped, result)`.
     pub fn reverify(&self, m: &Manifest, rs: &RevisionState) -> (usize, io::Result<()>) {
         let mut dropped = 0;
         let mut errs = Vec::new();
         for fm in &m.files {
             let fs = rs.file_state(fm);
-            // A file of small segments: its side file, read once.
             let sums = (fm.small() && !fm.hashed())
                 .then(|| self.segment_sums(&m.model, &m.revision, fm, 0, fm.num_segments()));
             let held = fs.complete || fs.segments_done.iter().any(|d| *d);
             if !held {
                 continue;
             }
-            // The file is opened without following a symlink, and its size
-            // is put back through the same descriptor, so nothing outside
-            // the store is read or truncated. Anything but a regular file is
-            // gone.
-            let f = open_regular(&self.file_path_str(&m.model, &m.revision, &fm.path)).ok();
+            let f = self
+                .checked_file_path(&m.model, &m.revision, &fm.path)
+                .and_then(|p| open_regular(&p))
+                .ok();
             if let Some(f) = &f {
                 match f.metadata() {
                     Ok(md) if md.len() as i64 == fm.size => {}
@@ -524,13 +750,9 @@ impl Store {
                     None => fs.segment_hash(fm, i),
                 };
                 if want.is_empty() && fs.complete && !fm.sha256.is_empty() && f.is_some() {
-                    // Verified whole, and no segment hash recorded (a root's
-                    // whole download of a file of small segments): the
-                    // whole-file check below speaks for it.
                     continue;
                 }
                 let ok = match &f {
-                    // An error is a short file: the segment is gone.
                     Some(f) if !want.is_empty() => {
                         hash_segment(f, fm, i).is_ok_and(|sum| sum == want)
                     }
@@ -541,8 +763,6 @@ impl Store {
                     dropped += 1;
                 }
             }
-            // complete first: only a complete file is hashed whole, as in
-            // Go; a partial file of hundreds of GB is never hashed.
             let whole_bad = || match &f {
                 None => true,
                 Some(f) => {
@@ -555,9 +775,12 @@ impl Store {
             };
             if fs.complete && whole_bad() {
                 if sums.is_some() && f.is_some() {
+                    let cur = rs.file_state(fm);
                     for i in 0..fm.num_segments() {
-                        rs.drop_segment(fm, i);
-                        dropped += 1;
+                        if cur.segments_done.get(i).copied().unwrap_or(false) {
+                            rs.drop_segment(fm, i);
+                            dropped += 1;
+                        }
                     }
                 }
                 rs.update(fm, |fs| fs.complete = false);
@@ -570,9 +793,7 @@ impl Store {
     }
 }
 
-/// Copies up to `n` bytes from `src` to `dst` at their file offsets, with
-/// `copy_file_range` where the kernel can, and returns how many it copied:
-/// fewer only at the end of `src`.
+/// Copies up to `n` bytes from `src` to `dst`, preferring `copy_file_range` on Linux.
 fn copy_n(dst: &File, dst_path: &str, src: &File, src_path: &str, n: i64) -> io::Result<i64> {
     let mut done = 0i64;
     #[cfg(target_os = "linux")]
@@ -580,8 +801,7 @@ fn copy_n(dst: &File, dst_path: &str, src: &File, src_path: &str, n: i64) -> io:
         use std::os::fd::AsRawFd;
         while done < n {
             let want = (n - done).min(1 << 30) as usize;
-            // SAFETY: null offsets make the kernel use and advance both
-            // descriptors' file offsets; both are open for this call.
+            // SAFETY: null offsets advance both open file descriptors' offsets.
             let r = unsafe {
                 libc::copy_file_range(
                     src.as_raw_fd(),
@@ -597,7 +817,7 @@ fn copy_n(dst: &File, dst_path: &str, src: &File, src_path: &str, n: i64) -> io:
                 continue;
             }
             if r == 0 && done > 0 {
-                return Ok(done); // end of src
+                return Ok(done);
             }
             let code = if r == 0 {
                 0
@@ -608,9 +828,6 @@ fn copy_n(dst: &File, dst_path: &str, src: &File, src_path: &str, n: i64) -> io:
             };
             match code {
                 libc::EINTR => continue,
-                // Nothing copied yet, and the kernel cannot do it for these
-                // files (or reads nothing, as for some special files): copy
-                // by hand, as Go does.
                 0
                 | libc::ENOSYS
                 | libc::EXDEV
@@ -646,9 +863,8 @@ fn copy_n(dst: &File, dst_path: &str, src: &File, src_path: &str, n: i64) -> io:
     Ok(done)
 }
 
-/// Writes bytes `[start, start+length)` of `f` to `w` in chunks of at most
-/// [`DEFAULT_SEGMENT_SIZE`], dropping each chunk from page cache as soon as
-/// it is read: at most one chunk stays resident however large the file is.
+/// Streams `[start, start+length)` of `f` into `w` in bounded chunks, dropping
+/// each chunk from page cache immediately after reading.
 pub(crate) fn hash_uncached(
     f: &File,
     start: i64,
@@ -684,9 +900,7 @@ pub(crate) fn hash_uncached(
     Ok(())
 }
 
-/// Reads segment `i` of fm from disk and reports whether it matches the
-/// manifest's hash for that segment, dropping the segment's pages from
-/// page cache afterwards.
+/// Verifies segment `i` of `fm` on disk against its manifest hash.
 pub fn verify_segment(f: &File, fm: &FileManifest, i: usize) -> io::Result<bool> {
     let Some(want) = fm.segment_sha256.get(i) else {
         return Err(osx::other(format!(
@@ -698,8 +912,7 @@ pub fn verify_segment(f: &File, fm: &FileManifest, i: usize) -> io::Result<bool>
     Ok(hash_segment(f, fm, i)? == *want)
 }
 
-/// Opens `path` read-write, failing if it is a symlink or not a regular
-/// file.
+/// Opens `path` read-write without following symlinks, verifying it is a regular file.
 fn open_regular(path: &str) -> io::Result<File> {
     let fl = Flags {
         read: true,
@@ -718,8 +931,7 @@ fn whole_file_ok(f: &File, fm: &FileManifest) -> bool {
     verify_whole_file(f, fm).unwrap_or(false)
 }
 
-/// The sha256 of segment `i` of fm as it is on disk, dropping its pages
-/// from page cache afterwards.
+/// Computes the SHA-256 of segment `i` of `fm` on disk.
 pub fn hash_segment(f: &File, fm: &FileManifest, i: usize) -> io::Result<String> {
     let (start, end) = fm.segment_bounds(i);
     let mut h = Sha256::new();
@@ -728,9 +940,7 @@ pub fn hash_segment(f: &File, fm: &FileManifest, i: usize) -> io::Result<String>
     Ok(hex::encode(h.finalize()))
 }
 
-/// The sha256 of segments `first` to `first+n-1` of fm as they are on
-/// disk, streaming each through the hash and dropping its pages from page
-/// cache afterwards.
+/// Computes SHA-256 digests for `n` consecutive segments starting at `first`.
 pub fn hash_segments(
     f: &File,
     fm: &FileManifest,
@@ -748,15 +958,13 @@ pub fn hash_segments(
     Ok(out)
 }
 
-/// Whether the file is exactly `fm.size` bytes and matches the manifest's
-/// whole-file hash. It is the final authority on correctness. Pages are
-/// dropped from page cache chunk by chunk as they are hashed.
+/// Verifies that `f` has exact size `fm.size` and matches `fm.sha256`.
 pub fn verify_whole_file(f: &File, fm: &FileManifest) -> io::Result<bool> {
     verify_whole_file_from(f, fm, Sha256::new(), 0)
 }
 
-/// [`verify_whole_file`] for a caller whose `h` has the file's first
-/// `from` bytes in it already: only the rest is read.
+/// Continues whole-file SHA-256 verification from byte offset `from` using a
+/// partially populated digest `h`.
 pub fn verify_whole_file_from(
     f: &File,
     fm: &FileManifest,
@@ -768,8 +976,6 @@ pub fn verify_whole_file_from(
         .map_err(|e| osx::errno(e.raw_os_error().unwrap_or(libc::EIO)))?
         .len() as i64;
     if fm.sha256.is_empty() {
-        // A file the origin gave no digest for: every segment was checked
-        // as it landed, and there is nothing more to check it against.
         return Ok(size == fm.size);
     }
     if size != fm.size {

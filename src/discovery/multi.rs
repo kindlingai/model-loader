@@ -1,4 +1,4 @@
-//! Port of `multi.go`: the union of several backends.
+//! Multi-backend discovery union with address deduplication.
 
 use std::collections::HashSet;
 use std::sync::Arc;

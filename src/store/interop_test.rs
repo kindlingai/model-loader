@@ -1,14 +1,5 @@
-//! The store files the Go package writes and the ones this port writes are
-//! the same bytes, both ways.
-//!
-//! `testdata/go-store` was written by the Go package with
-//! `testdata/storefix/main.go` (`go run ./cmd gen <dir>`, see its header).
-//! [`rust_writes_what_go_writes`] builds the same store with the same
-//! operations and compares every file; [`go_fixture_round_trip`] reads the
-//! Go store and writes it back. Set `MODEL_LOADER_STORE_OUT` to keep the
-//! store the Rust test builds, for `go run ./cmd check <dir> <scratch>`,
-//! which loads it with the Go package and checks Go writes it back the
-//! same.
+//! On-disk format compatibility tests for manifests, revision state JSON, and
+//! side-file segment hashes against `testdata/go-store`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -275,24 +266,20 @@ fn build(dir: &Path) {
     s.save_state(&RevisionState::new(&m3)).unwrap();
 }
 
-// The same operations write the same files as the Go package.
 #[test]
-fn rust_writes_what_go_writes() {
+fn store_writes_match_fixture() {
     let _c = with_chunk(DEFAULT_SEGMENT_SIZE);
     let tmp = temp_dir();
-    let dir = match std::env::var_os("MODEL_LOADER_STORE_OUT") {
-        Some(d) => PathBuf::from(d),
-        None => tmp.path().to_path_buf(),
-    };
-    build(&dir);
+    let dir = tmp.path();
+    build(dir);
     for (model, revision) in REVISIONS {
         assert_eq!(
-            String::from_utf8(manifest_file(&dir, model, revision)).unwrap(),
+            String::from_utf8(manifest_file(dir, model, revision)).unwrap(),
             String::from_utf8(manifest_file(&fixture(), model, revision)).unwrap(),
             "manifest {model}@{revision}"
         );
         assert_eq!(
-            normal(&state_file(&dir, model, revision)),
+            normal(&state_file(dir, model, revision)),
             normal(&state_file(&fixture(), model, revision)),
             "state {model}@{revision}"
         );

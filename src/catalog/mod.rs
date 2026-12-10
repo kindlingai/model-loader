@@ -1,0 +1,393 @@
+//! Fleet-wide model catalog and per-node selection configuration (TOML).
+//!
+//! The catalog lists every model the fleet may serve, pinned to a source and
+//! revision. A node's selection file picks whole models or partial file/range
+//! subsets from the catalog.
+
+pub(crate) mod gofmt;
+mod pathmatch;
+mod pieces;
+
+use std::collections::HashSet;
+use std::fmt;
+use std::io::Read as _;
+use std::path::Path;
+
+use serde::de::Deserializer;
+use serde::{Deserialize, Serialize};
+
+pub use pathmatch::{ERR_BAD_PATTERN, path_match};
+pub use pieces::{ByteRange, FileRanges, Pieces, match_path, validate_glob};
+
+use gofmt::quote;
+
+/// Upper bound on catalog and selection file sizes read from disk (16 MiB).
+const MAX_CONFIG_BYTES: u64 = 16 << 20;
+
+/// An error from loading, parsing, or validating a catalog or selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(pub String, Option<std::io::ErrorKind>);
+
+impl Error {
+    pub(crate) fn other(msg: impl Into<String>) -> Self {
+        Error(msg.into(), None)
+    }
+
+    pub(crate) fn io(msg: impl Into<String>, kind: std::io::ErrorKind) -> Self {
+        Error(msg.into(), Some(kind))
+    }
+
+    /// Whether loading failed because the target file does not exist.
+    pub fn is_not_found(&self) -> bool {
+        self.1 == Some(std::io::ErrorKind::NotFound)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<String> for Error {
+    fn from(s: String) -> Self {
+        Error(s, None)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(s: &str) -> Self {
+        Error(s.to_string(), None)
+    }
+}
+
+/// Which source plugin resolves and fetches a model (`source.type`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SourceType {
+    /// `http`: a plain HTTP(S) file tree with a `manifest.json`.
+    Http,
+    /// `huggingface`: a Hugging Face Hub repo.
+    HuggingFace,
+    /// Any other value, as written; empty when unset.
+    Other(String),
+}
+
+impl SourceType {
+    /// The string representation (`"http"`, `"huggingface"`, or raw value).
+    pub fn as_str(&self) -> &str {
+        match self {
+            SourceType::Http => "http",
+            SourceType::HuggingFace => "huggingface",
+            SourceType::Other(s) => s,
+        }
+    }
+}
+
+impl Default for SourceType {
+    fn default() -> Self {
+        SourceType::Other(String::new())
+    }
+}
+
+impl From<&str> for SourceType {
+    fn from(s: &str) -> Self {
+        match s {
+            "http" => SourceType::Http,
+            "huggingface" => SourceType::HuggingFace,
+            other => SourceType::Other(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for SourceType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for SourceType {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SourceType {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s: String = nullable(d)?;
+        Ok(SourceType::from(s.as_str()))
+    }
+}
+
+/// Where a model's files originate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    /// `type`.
+    #[serde(rename = "type", default)]
+    pub kind: SourceType,
+    /// The Hugging Face repo id (`org/name`), for [`SourceType::HuggingFace`].
+    #[serde(default, deserialize_with = "nullable")]
+    pub repo: String,
+    /// The base URL of the file tree, for [`SourceType::Http`].
+    #[serde(default, deserialize_with = "nullable")]
+    pub url: String,
+}
+
+/// One catalog entry: a named model pinned to a specific revision of a source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Model {
+    /// A stable identifier for the model, independent of the source's own
+    /// naming. Nodes and the server's endpoints key on it.
+    #[serde(default, deserialize_with = "nullable")]
+    pub name: String,
+    /// Where the files come from.
+    #[serde(default, deserialize_with = "nullable")]
+    pub source: Source,
+    /// The pinned revision (branch, tag or commit).
+    #[serde(default, deserialize_with = "nullable")]
+    pub revision: String,
+    /// Advisory total size in bytes (`size_hint`), for disk planning and
+    /// progress before a manifest is known. The manifest is authoritative.
+    #[serde(default, deserialize_with = "nullable")]
+    pub size_hint: i64,
+    /// Free-form notes.
+    #[serde(default, deserialize_with = "nullable")]
+    pub notes: String,
+    /// `segment_sizes`: the first rule whose glob matches a file sets its
+    /// segment size; every other file has 64 MiB segments. Only a root reads
+    /// it, when it makes the manifest.
+    #[serde(default, deserialize_with = "nullable")]
+    pub segment_sizes: Vec<SegmentSizeRule>,
+}
+
+/// Gives the files `path` matches segments of `size` bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SegmentSizeRule {
+    /// A glob over manifest paths, as in a partial selection.
+    #[serde(default, deserialize_with = "nullable")]
+    pub path: String,
+    /// A multiple of 4 KiB, from 4 KiB to 64 MiB.
+    #[serde(default, deserialize_with = "nullable")]
+    pub size: i64,
+}
+
+/// The smallest segment size, and the unit every segment size is a multiple
+/// of: one filesystem block, so evicting a segment frees its blocks.
+const MIN_SEGMENT_SIZE: i64 = 4 << 10;
+/// The largest segment size, the default.
+const MAX_SEGMENT_SIZE: i64 = 64 << 20;
+
+impl Model {
+    /// The segment size a rule gives the file at `path`, or 0 when none
+    /// matches (the default, 64 MiB).
+    pub fn segment_size_for(&self, path: &str) -> i64 {
+        self.segment_sizes
+            .iter()
+            .find(|r| match_path(&r.path, path))
+            .map_or(0, |r| r.size)
+    }
+}
+
+/// The full fleet-wide desired state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    /// `models`.
+    #[serde(default, deserialize_with = "nullable")]
+    pub models: Vec<Model>,
+}
+
+/// Parses a `catalog.toml` document.
+pub fn parse(data: &[u8]) -> Result<Catalog, Error> {
+    let text =
+        std::str::from_utf8(data).map_err(|e| Error::other(format!("parse catalog: {e}")))?;
+    let c: Catalog =
+        toml::from_str(text).map_err(|e| Error::other(format!("parse catalog: {e}")))?;
+    c.validate()?;
+    Ok(c)
+}
+
+/// Reads and parses a `catalog.toml` file from disk.
+pub fn load(path: impl AsRef<Path>) -> Result<Catalog, Error> {
+    let data = read_bounded(path.as_ref(), "load catalog")?;
+    parse(&data)
+}
+
+impl Catalog {
+    /// Checks that every entry is well formed and each `(name, revision)` pair
+    /// appears once. One name may be pinned at several revisions; every node
+    /// keys models by `name@revision`.
+    pub fn validate(&self) -> Result<(), Error> {
+        let mut seen = HashSet::with_capacity(self.models.len());
+        for (i, m) in self.models.iter().enumerate() {
+            if m.name.is_empty() {
+                return Err(format!("catalog: entry {i}: name is required").into());
+            }
+            let name = quote(&m.name);
+            if m.name.contains('/') {
+                return Err(format!(
+                    "catalog: model {name}: name must not contain '/' (it is a URL path segment)"
+                )
+                .into());
+            }
+            if !crate::store::Store::valid_model(&m.name) {
+                return Err(format!("catalog: model {name}: invalid model name").into());
+            }
+            let key = format!("{}@{}", m.name, m.revision);
+            if !seen.insert(key.clone()) {
+                return Err(format!("catalog: duplicate model {key}").into());
+            }
+            if m.revision.is_empty() {
+                return Err(format!("catalog: model {name}: revision is required (pin it)").into());
+            }
+            if !crate::store::Store::valid_revision(&m.revision) {
+                return Err(format!(
+                    "catalog: model {name}: invalid revision {}",
+                    quote(&m.revision)
+                )
+                .into());
+            }
+            match &m.source.kind {
+                SourceType::HuggingFace if m.source.repo.is_empty() => {
+                    return Err(
+                        format!("catalog: model {name}: huggingface source requires repo").into(),
+                    );
+                }
+                SourceType::Http if m.source.url.is_empty() => {
+                    return Err(format!("catalog: model {name}: http source requires url").into());
+                }
+                SourceType::Http | SourceType::HuggingFace => {}
+                SourceType::Other(t) if t.is_empty() => {
+                    return Err(format!("catalog: model {name}: source.type is required").into());
+                }
+                SourceType::Other(t) => {
+                    return Err(
+                        format!("catalog: model {name}: unknown source type {}", quote(t)).into(),
+                    );
+                }
+            }
+            for r in &m.segment_sizes {
+                if let Err(e) = validate_glob(&r.path) {
+                    return Err(format!("catalog: model {name}: segment_sizes: {e}").into());
+                }
+                if r.size < MIN_SEGMENT_SIZE
+                    || r.size > MAX_SEGMENT_SIZE
+                    || r.size % MIN_SEGMENT_SIZE != 0
+                {
+                    return Err(format!(
+                        "catalog: model {name}: segment_sizes: {}: size {} is not a multiple of 4 KiB from 4 KiB to 64 MiB",
+                        r.path, r.size
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The subset of the catalog `s` matches, in catalog order.
+    pub fn wanted(&self, s: &Selection) -> Vec<Model> {
+        self.models
+            .iter()
+            .filter(|m| s.matches(&m.name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// A node's local choice of which catalog entries to materialize. The
+/// catalog is fleet-wide; disk is not, so a node opts in to a subset (or
+/// `*` for all of it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    /// Names whole models by name glob.
+    #[serde(default, deserialize_with = "nullable")]
+    pub wanted: Vec<String>,
+    /// Names parts of models. A model `wanted` also matches is held whole.
+    #[serde(default, deserialize_with = "nullable")]
+    pub partial: Vec<Pieces>,
+}
+
+impl Selection {
+    /// Checks every partial entry.
+    pub fn validate(&self) -> Result<(), Error> {
+        for (i, p) in self.partial.iter().enumerate() {
+            if let Err(e) = p.validate() {
+                return Err(format!("selection: partial entry {i}: {e}").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports whether `name` is selected: shell-style globs (`path_match`
+    /// semantics), and `*` meaning everything.
+    pub fn matches(&self, name: &str) -> bool {
+        self.wanted
+            .iter()
+            .any(|p| p == "*" || path_match(p, name) == Ok(true))
+    }
+}
+
+/// Parses a `selection.toml` document.
+pub fn parse_selection(data: &[u8]) -> Result<Selection, Error> {
+    let text =
+        std::str::from_utf8(data).map_err(|e| Error::other(format!("parse selection: {e}")))?;
+    let s: Selection =
+        toml::from_str(text).map_err(|e| Error::other(format!("parse selection: {e}")))?;
+    s.validate()?;
+    Ok(s)
+}
+
+/// Reads and parses a node's local `selection.toml` file.
+pub fn load_selection(path: impl AsRef<Path>) -> Result<Selection, Error> {
+    let data = read_bounded(path.as_ref(), "load selection")?;
+    parse_selection(&data)
+}
+
+/// Reads at most [`MAX_CONFIG_BYTES`] from `path`.
+fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>, Error> {
+    let f = std::fs::File::open(path).map_err(|e| {
+        Error::io(
+            format!("{label}: {}", gofmt::path_error("open", path, &e)),
+            e.kind(),
+        )
+    })?;
+    let mut data = Vec::new();
+    f.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| {
+            Error::io(
+                format!("{label}: {}", gofmt::path_error("read", path, &e)),
+                e.kind(),
+            )
+        })?;
+    if data.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Error::other(format!(
+            "{label}: {}: file exceeds {MAX_CONFIG_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(data)
+}
+
+/// Deserializes a field that defaults to its zero value when null (for JSON
+/// callers) or absent.
+pub(crate) fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod catalog_test;
+#[cfg(test)]
+mod deploy_test;
+#[cfg(test)]
+mod segments_test;

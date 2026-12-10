@@ -1,0 +1,60 @@
+[package]
+name = "model-loader"
+version = "0.1.13"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Fetch large model files once and fan out over LAN"
+repository = "https://github.com/kindlingai/model-loader"
+publish = false
+
+[[bin]]
+name = "model-loader"
+path = "src/main.rs"
+
+[lib]
+name = "model_loader"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+# k8s discovery: a DNS client, since musl getaddrinfo returns at most 48 addresses.
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+libc = "0.2"
+percent-encoding = "2"
+# System roots (SSL_CERT_FILE, SSL_CERT_DIR) for private CAs and mirrors.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+# source tests: a local TLS server, to check HTTP/2 is negotiated only when asked for.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+# A panic in any task ends the process, as in Go, so a supervisor
+# restarts it.
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Debug builds hash gigabytes in tests; keep sha2 fast.
+[profile.dev.package.sha2]
+opt-level = 3

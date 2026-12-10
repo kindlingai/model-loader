@@ -1,12 +1,13 @@
-# Runs release-please on pushes to main to maintain a Release PR (CHANGELOG.md,
-# .release-please-manifest.json) and, once merged, create the vX.Y.Z tag and
-# GitHub Release. When release-please cuts a release — or when triggered
-# manually via workflow_dispatch for an existing v* tag — tests the tagged
-# commit, then publishes:
+# Runs release-please on pushes to main to maintain a Release PR (Cargo.toml,
+# Cargo.lock, CHANGELOG.md, .release-please-manifest.json) and, once merged,
+# create the vX.Y.Z tag and GitHub Release. When release-please cuts a release
+# (or when triggered manually via workflow_dispatch for an existing v* tag),
+# this workflow tests the tagged commit, builds each architecture once on a
+# native runner, and publishes:
 #   - ghcr.io/kindlingai/model-loader:<version> and :v<version> for linux/amd64
 #     and linux/arm64, plus :latest for the newest non-prerelease version
-#   - linux amd64/arm64 tarballs, SHA256SUMS, and build-provenance attestations
-#     attached to the GitHub Release
+#   - linux amd64/arm64 and darwin arm64 tarballs, SHA256SUMS, and
+#     build-provenance attestations attached to the GitHub Release
 name: release
 
 on:
@@ -24,10 +25,11 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  CARGO_INCREMENTAL: 0
 
 jobs:
   release-please:
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     concurrency:
       group: ${{ github.event_name == 'push' && 'release-please' || format('release-dispatch-{0}', github.run_id) }}
@@ -45,6 +47,8 @@ jobs:
     steps:
       - id: app-token
         if: github.event_name == 'push' && env.HAS_APP == 'true'
+        # Fall back to GITHUB_TOKEN when the app is unavailable or not installed.
+        continue-on-error: true
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
@@ -65,7 +69,7 @@ jobs:
     if: >-
       (github.event_name == 'push' && needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true') ||
       (github.event_name == 'workflow_dispatch' && !cancelled())
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -123,7 +127,11 @@ jobs:
 
   test:
     needs: setup
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 30
+    env:
+      NEXTEST_VERSION: 0.9.152
+      NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
     permissions:
       contents: read
     steps:
@@ -131,133 +139,234 @@ jobs:
         with:
           ref: ${{ needs.setup.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test -race ./...
-
-  binaries:
-    needs: [setup, test]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-      - name: Build tarballs
-        env:
-          VERSION: ${{ needs.setup.outputs.version }}
+      - name: install Rust
         run: |
           set -euo pipefail
-          mkdir -p build dist
-          for arch in amd64 arm64; do
-            name="model-loader_${VERSION}_linux_${arch}"
-            mkdir -p "build/$name"
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-              -ldflags "-s -w -X main.version=$VERSION" \
-              -o "build/$name/model-loader" ./cmd/model-loader
-            cp README.md LICENSE "build/$name/"
-            tar -C build -czf "dist/$name.tar.gz" "$name"
-          done
-          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
-          cat dist/SHA256SUMS
-      - name: Check the tag matches the binary
-        env:
-          VERSION: ${{ needs.setup.outputs.version }}
-        run: |
-          set -euo pipefail
-          got=$("build/model-loader_${VERSION}_linux_amd64/model-loader" -version)
-          echo "tag $VERSION, binary: $got"
-          [ "$got" = "model-loader $VERSION" ]
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: dist
-          path: dist/
-          retention-days: 1
+          rustup toolchain install
+          curl -LsSf -o /tmp/nextest.tgz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  /tmp/nextest.tgz" | sha256sum -c -
+          tar zxf /tmp/nextest.tgz -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: test
+        run: cargo nextest run --locked
+      - name: scale (release)
+        run: cargo nextest run --locked --cargo-profile release -E 'test(/scale_/)'
 
-  image:
+  # Build each architecture once on its native runner so no QEMU emulation is
+  # needed. Each run produces both the release tarball and a staging GHCR
+  # image digest joined in the finalize job.
+  build:
     needs: [setup, test]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    name: build / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    concurrency:
+      group: release-build-${{ matrix.arch }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - arch: arm64
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.setup.outputs.commit }}
           persist-credentials: false
-      - name: Pick the image tags
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image (${{ matrix.arch }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: VERSION=${{ needs.setup.outputs.version }}
+          tags: model-loader:${{ needs.setup.outputs.version }}
+          load: true
+          provenance: false
+          sbom: false
+      - name: Check native image architecture and version
         env:
           VERSION: ${{ needs.setup.outputs.version }}
-          UPDATE_LATEST: ${{ needs.setup.outputs.update_latest }}
         run: |
           set -euo pipefail
-          tags="$IMAGE:$VERSION,$IMAGE:v$VERSION"
-          if [ "$UPDATE_LATEST" = true ]; then
-            tags="$tags,$IMAGE:latest"
-          fi
-          echo "TAGS=$tags" >> "$GITHUB_ENV"
-      # QEMU only so the arm64 image can be run below; the build itself
-      # cross-compiles on the runner's platform.
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+          want=$(uname -m)
+          got_arch=$(docker run --rm --entrypoint /bin/uname "model-loader:$VERSION" -m)
+          echo "runner $want, image $got_arch"
+          [ "$want" = "$got_arch" ]
+          got_ver=$(docker run --rm "model-loader:$VERSION" --version)
+          echo "${{ matrix.arch }} image: $got_ver"
+          [ "$got_ver" = "model-loader $VERSION" ]
+      - name: Pack static tarball
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="model-loader_${VERSION}_linux_${{ matrix.arch }}"
+          mkdir -p "build/$name" dist
+          cid=$(docker create "model-loader:$VERSION")
+          trap 'docker rm "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "$cid:/usr/local/bin/model-loader" "build/$name/model-loader"
+          docker rm "$cid" >/dev/null
+          trap - EXIT
+          got=$("build/$name/model-loader" --version)
+          echo "${{ matrix.arch }} binary: $got"
+          [ "$got" = "model-loader $VERSION" ]
+          cp README.md LICENSE "build/$name/"
+          tar -C build -czf "dist/$name.tar.gz" "$name"
+          ls -l dist
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # GHCR deletes the underlying manifest when a tag is deleted, so each
+      # architecture pushes to a reusable staging tag and the release job
+      # joins the per-arch digests into the multi-arch tags.
+      - name: Push per-arch image digest
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          ref="$IMAGE:staging-${{ matrix.arch }}"
+          docker tag "model-loader:$VERSION" "$ref"
+          docker push -q "$ref"
+          d=$(docker buildx imagetools inspect --raw "$ref" | sha256sum | cut -d' ' -f1)
+          echo "$IMAGE@sha256:$d" > "digests/${{ matrix.arch }}"
+          cat "digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            dist/
+            digests/
+          retention-days: 1
+
+  build-macos:
+    needs: [setup, test]
+    name: build / darwin-arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    concurrency:
+      group: release-build-darwin-arm64
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.commit }}
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = "arm64" ]
+          rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build binary (darwin-arm64)
+        env:
+          MODEL_LOADER_VERSION: ${{ needs.setup.outputs.version }}
+        run: cargo build --locked --release --target aarch64-apple-darwin --bin model-loader
+      - name: Verify binary and pack tarball
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = "arm64" ]
+          bin="./target/aarch64-apple-darwin/release/model-loader"
+          file "$bin"
+          got=$("$bin" --version)
+          echo "darwin_arm64 binary: $got"
+          [ "$got" = "model-loader $VERSION" ]
+          name="model-loader_${VERSION}_darwin_arm64"
+          mkdir -p "build/$name" dist
+          install -m 0755 "$bin" "build/$name/model-loader"
+          cp README.md LICENSE "build/$name/"
+          tar -C build -czf "dist/$name.tar.gz" "$name"
+          tar -tzf "dist/$name.tar.gz"
+          ls -l dist
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-darwin-arm64
+          if-no-files-found: error
+          path: dist/
+          retention-days: 1
+
+  release:
+    needs: [setup, build, build-macos]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 15
+    concurrency:
+      group: release-assets-${{ needs.setup.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: build-*
+          path: build/
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          build-args: VERSION=${{ needs.setup.outputs.version }}
-          tags: ${{ env.TAGS }}
-          push: true
-      - name: Check each architecture runs and reports the tag
+      - id: join
+        name: Join multi-arch image tags
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+          UPDATE_LATEST: ${{ needs.setup.outputs.update_latest }}
+        run: |
+          set -euo pipefail
+          args=(-t "$IMAGE:$VERSION" -t "$IMAGE:v$VERSION")
+          if [ "$UPDATE_LATEST" = true ]; then
+            args+=(-t "$IMAGE:latest")
+          fi
+          docker buildx imagetools create "${args[@]}" \
+            "$(cat build/build-amd64/digests/amd64)" \
+            "$(cat build/build-arm64/digests/arm64)"
+          platforms=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | grep Platform)
+          echo "$platforms"
+          grep -q 'linux/amd64' <<< "$platforms"
+          grep -q 'linux/arm64' <<< "$platforms"
+          digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | sha256sum | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Assemble tarballs and SHA256SUMS
         env:
           VERSION: ${{ needs.setup.outputs.version }}
         run: |
           set -euo pipefail
-          for arch in amd64 arm64; do
-            got=$(docker run --rm --pull always --platform "linux/$arch" "$IMAGE:$VERSION" -version)
-            echo "$arch: $got"
-            [ "$got" = "model-loader $VERSION" ]
+          mkdir -p dist
+          find build -type f -name '*.tar.gz' -exec cp {} dist/ \;
+          for target in linux_amd64 linux_arm64 darwin_arm64; do
+            test -f "dist/model-loader_${VERSION}_${target}.tar.gz"
           done
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
       # GitHub artifact attestations require a public repository (or GitHub Enterprise Cloud).
       - if: github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.join.outputs.digest }}
           push-to-registry: true
-
-  release:
-    needs: [setup, binaries, image]
-    runs-on: blacksmith-2vcpu-ubuntu-2204
-    concurrency:
-      group: release-assets-${{ needs.setup.outputs.tag }}
-      cancel-in-progress: false
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: dist
-          path: dist/
-      # GitHub artifact attestations require a public repository (or GitHub Enterprise Cloud).
       - if: github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -270,7 +379,7 @@ jobs:
           VERSION: ${{ needs.setup.outputs.version }}
           COMMIT: ${{ needs.setup.outputs.commit }}
           PRERELEASE: ${{ needs.setup.outputs.prerelease }}
-          DIGEST: ${{ needs.image.outputs.digest }}
+          DIGEST: ${{ steps.join.outputs.digest }}
           PUBLIC: ${{ github.event.repository.visibility == 'public' }}
         run: |
           set -euo pipefail
@@ -279,7 +388,7 @@ jobs:
             echo "### Artifacts"
             echo
             echo "- Container image (\`linux/amd64\`, \`linux/arm64\`): \`$IMAGE:$VERSION@$DIGEST\`"
-            echo "- Tarballs: \`model-loader_${VERSION}_linux_amd64.tar.gz\`, \`model-loader_${VERSION}_linux_arm64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
+            echo "- Tarballs: \`model-loader_${VERSION}_linux_amd64.tar.gz\`, \`model-loader_${VERSION}_linux_arm64.tar.gz\`, \`model-loader_${VERSION}_darwin_arm64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
               echo
               echo "### Verification"

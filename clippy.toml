@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "std::process::exit", reason = "return std::process::ExitCode from main so destructors run cleanly" },
+    { path = "std::env::var", reason = "centralize environment variable reads in src/env.rs" },
+    { path = "std::env::var_os", reason = "centralize environment variable reads in src/env.rs" },
+]

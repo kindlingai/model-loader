@@ -1,0 +1,27 @@
+{
+  "model": "glm",
+  "revision": "main",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "files": [
+    {
+      "path": "config.json",
+      "size": 10,
+      "sha256": "cc4a7fdce61d47875b680cff04a07be0fd2a5d4381197456c89fe9903a7fef04",
+      "segment_sha256": [
+        "cc4a7fdce61d47875b680cff04a07be0fd2a5d4381197456c89fe9903a7fef04"
+      ],
+      "segment_size": 67108864
+    },
+    {
+      "path": "model-00001.safetensors",
+      "size": 201326597,
+      "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "segment_size": 67108864
+    },
+    {
+      "path": "a\u0026b/\u003cx\u003e.txt",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ]
+}

@@ -14,6 +14,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::Method;
+use reqwest::header::HeaderValue;
 use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
@@ -185,6 +187,25 @@ impl Registry {
             ))),
         }
     }
+
+    /// Asks Hugging Face Hub for (a range of) a file of a repo the catalog does
+    /// not name, with the asker's token, and returns its answer. Nothing is
+    /// stored.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn hf_passthrough(
+        &self,
+        cancel: &CancellationToken,
+        method: &Method,
+        repo: &str,
+        rev: &str,
+        path: &str,
+        auth: Option<HeaderValue>,
+        range: Option<HeaderValue>,
+    ) -> Result<reqwest::Response, Error> {
+        self.hf
+            .passthrough(cancel, method, repo, rev, path, auth, range)
+            .await
+    }
 }
 
 /// Formats an HTTP `Range` header value; `length <= 0` reads to EOF.
@@ -244,5 +265,7 @@ fn decode_first<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, String
     }
 }
 
+#[cfg(test)]
+mod passthrough_test;
 #[cfg(test)]
 mod source_test;

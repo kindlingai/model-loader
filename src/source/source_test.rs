@@ -19,17 +19,17 @@ use super::transport::Transport;
 use super::*;
 use crate::catalog::Source as CatalogSource;
 
-type Req = ::http::Request<()>;
-type Resp = ::http::Response<Full<Bytes>>;
-type Handler = Arc<dyn Fn(Req) -> Resp + Send + Sync>;
+pub(super) type Req = ::http::Request<()>;
+pub(super) type Resp = ::http::Response<Full<Bytes>>;
+pub(super) type Handler = Arc<dyn Fn(Req) -> Resp + Send + Sync>;
 
 /// A local test server (Go's `httptest.Server`); it stops with the test's
 /// runtime.
-struct TestServer {
-    url: String,
+pub(super) struct TestServer {
+    pub(super) url: String,
 }
 
-async fn serve(h: Handler) -> TestServer {
+pub(super) async fn serve(h: Handler) -> TestServer {
     serve_on(h, None).await
 }
 
@@ -69,18 +69,18 @@ async fn serve_on(h: Handler, tls: Option<tokio_rustls::TlsAcceptor>) -> TestSer
     }
 }
 
-fn respond(status: u16, body: impl Into<Bytes>) -> Resp {
+pub(super) fn respond(status: u16, body: impl Into<Bytes>) -> Resp {
     ::http::Response::builder()
         .status(status)
         .body(Full::new(body.into()))
         .expect("response")
 }
 
-fn not_found() -> Resp {
+pub(super) fn not_found() -> Resp {
     respond(404, "404 page not found\n")
 }
 
-fn redirect(to: &str) -> Resp {
+pub(super) fn redirect(to: &str) -> Resp {
     ::http::Response::builder()
         .status(302)
         .header("Location", to)
@@ -89,7 +89,7 @@ fn redirect(to: &str) -> Resp {
 }
 
 /// Go's `http.ServeContent` for a `bytes=a-b` range or none.
-fn serve_content(r: &Req, content: &[u8]) -> Resp {
+pub(super) fn serve_content(r: &Req, content: &[u8]) -> Resp {
     let Some(range) = r.headers().get("Range").and_then(|v| v.to_str().ok()) else {
         return respond(200, content.to_vec());
     };
@@ -109,7 +109,7 @@ fn serve_content(r: &Req, content: &[u8]) -> Resp {
         .expect("response")
 }
 
-fn header(r: &Req, name: &str) -> String {
+pub(super) fn header(r: &Req, name: &str) -> String {
     r.headers()
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -120,7 +120,7 @@ fn header(r: &Req, name: &str) -> String {
 /// A transport that sends every request to `target`'s host (Go's
 /// `rewriteHostTransport`), so code that hardcodes `https://huggingface.co`
 /// runs against a local server.
-fn rewrite_transport(target: &str) -> Arc<Transport> {
+pub(super) fn rewrite_transport(target: &str) -> Arc<Transport> {
     let target = Url::parse(target).expect("target");
     let mut t = Transport::from_clients(
         client_builder(false).build().expect("client"),

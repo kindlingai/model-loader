@@ -48,6 +48,8 @@ mod review_runs_test;
 #[cfg(test)]
 mod review_whole_test;
 #[cfg(test)]
+mod scale_test;
+#[cfg(test)]
 mod small_test;
 #[cfg(test)]
 mod testutil;

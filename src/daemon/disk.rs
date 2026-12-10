@@ -380,6 +380,22 @@ impl Daemon {
         Ok(room)
     }
 
+    /// Holds a reservation for each of needs, as a fetch would (tests).
+    #[cfg(test)]
+    pub(super) fn reserve(&self, needs: Vec<SpaceNeed>) {
+        let mut res = lock(&self.reserved);
+        for n in needs {
+            res.insert(
+                n.key,
+                Reservation {
+                    refs: 1,
+                    remaining: n.remaining,
+                    chunk: n.chunk,
+                },
+            );
+        }
+    }
+
     /// The store's use and what every reservation still has to fetch. What
     /// is still to fetch is read first: a segment that lands in between is
     /// then counted twice, never not at all. disk_mu is held.

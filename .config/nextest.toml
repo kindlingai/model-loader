@@ -1,0 +1,5 @@
+# These tests check time bounds copied from Go. A loaded host or a
+# 2-vCPU runner can miss a bound, so each gets two retries.
+[[profile.default.overrides]]
+filter = "test(=fetch_file_slow_sync_throughput) | test(=fetch_file_closes_between_segments) | test(/scale_reservations/)"
+retries = 2

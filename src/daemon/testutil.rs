@@ -852,3 +852,19 @@ pub(super) fn consumer_verified(
     }
     false
 }
+
+/// Go's `interleaved`: a synthetic width file laid out as gr8's exlr8
+/// release is: expert halves of every rank in turn, so every 64 MiB of it
+/// holds halves of every rank. It returns the file and rank 0's halves.
+pub(super) fn interleaved(
+    halves: usize,
+    half_size: usize,
+    ranks: usize,
+) -> (Vec<u8>, Vec<ByteRange>) {
+    let content = pattern(halves * half_size, b'h');
+    let mine = (0..halves)
+        .filter(|h| h % ranks == 0)
+        .map(|h| br((h * half_size) as i64, half_size as i64))
+        .collect();
+    (content, mine)
+}

@@ -22,6 +22,8 @@ mod contract_test;
 #[cfg(test)]
 mod daemon_test;
 #[cfg(test)]
+mod dedup_test;
+#[cfg(test)]
 mod partial_test;
 #[cfg(test)]
 mod pull_test;
@@ -527,7 +529,6 @@ impl Daemon {
 
     /// Replaces the catalog (tests do; Go assigns `cfg.Catalog`).
     #[cfg(test)]
-    #[allow(dead_code)] // TODO(tests)
     fn set_catalog(&self, c: Catalog) {
         *self.catalog.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(c);
     }

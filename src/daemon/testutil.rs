@@ -868,3 +868,42 @@ pub(super) fn interleaved(
         .collect();
     (content, mine)
 }
+
+/// Requests per file path, as Go's `sync.Map` of counters.
+pub(super) type Counts = Arc<Mutex<BTreeMap<String, i32>>>;
+
+/// Go's `newCountingWANServer`: serves files as a plain HTTP source, with
+/// Range support, and counts GETs per file, so a test can tell which files
+/// were actually downloaded.
+pub(super) async fn counting_wan_server(files: &[(&str, &[u8])]) -> (TestServer, Counts) {
+    let files: BTreeMap<String, Vec<u8>> = files
+        .iter()
+        .map(|(p, c)| (p.to_string(), c.to_vec()))
+        .collect();
+    let entries: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(p, c)| serde_json::json!({"path": p, "size": c.len(), "sha256": sha_hex(c)}))
+        .collect();
+    let manifest = serde_json::json!({ "files": entries }).to_string() + "\n";
+    let counts: Counts = Arc::default();
+    let cs = counts.clone();
+    let ts = serve(handler(move |req| {
+        let p = req.uri.path().trim_start_matches('/').to_string();
+        let r = if p == "manifest.json" {
+            reply(200, manifest.clone())
+        } else if let Some(content) = files.get(&p) {
+            *lock(&cs).entry(p).or_default() += 1;
+            serve_content(&req, content)
+        } else {
+            Reply::not_found()
+        };
+        Box::pin(async move { r })
+    }))
+    .await;
+    (ts, counts)
+}
+
+/// Go's `getCount`.
+pub(super) fn get_count(counts: &Counts, name: &str) -> i32 {
+    lock(counts).get(name).copied().unwrap_or(0)
+}

@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
-use super::{Daemon, Error, ErrorKind, lock};
+use super::{Daemon, Error, ErrorKind, blocking, lock};
 use crate::catalog::{Model, Pieces, Selection};
 use crate::logf;
 use crate::request::{self, Request};
@@ -183,7 +183,7 @@ impl Daemon {
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             let mut ch = self.change.subscribe();
-            let st = self.request_status(name);
+            let st = self.request_status_blocking(name).await;
             match &st {
                 None => return None,
                 Some(s) if s.state == STATE_READY || s.state == STATE_INVALID => return st,
@@ -192,9 +192,19 @@ impl Daemon {
             tokio::select! {
                 _ = ch.changed() => {}
                 _ = tick.tick() => {}
-                _ = cancel.cancelled() => return self.request_status(name), // as it is now, not as it was
+                _ = cancel.cancelled() => return self.request_status_blocking(name).await, // as it is now, not as it was
             }
         }
+    }
+
+    /// request_status, off the async threads: it reads the manifest and
+    /// counts what is held.
+    async fn request_status_blocking(&self, name: &str) -> Option<RequestStatus> {
+        let (d, name) = (self.arc(), name.to_string());
+        blocking(move || d.request_status(&name))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Go's `DeleteRequest` (server.Requests).

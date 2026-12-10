@@ -169,12 +169,18 @@ impl Daemon {
     /// revision shares it, so concurrent fetches never save over each other.
     pub(super) fn rev_state(&self, m: &Manifest) -> std::io::Result<Arc<RevisionState>> {
         let key = want::key(&m.model, &m.revision);
-        let mut states = lock(&self.states);
-        if let Some(rs) = states.get(&key) {
+        if let Some(rs) = lock(&self.states).get(&key) {
+            return Ok(rs.clone());
+        }
+        // Loaded outside states, so a slow load does not hold up begin_use;
+        // under state_load_mu, so a retire cannot remove the files between
+        // the load and the insert.
+        let _load = lock(&self.state_load_mu);
+        if let Some(rs) = lock(&self.states).get(&key) {
             return Ok(rs.clone());
         }
         let rs = Arc::new(self.store.load_state(m)?);
-        states.insert(key, rs.clone());
+        lock(&self.states).insert(key, rs.clone());
         Ok(rs)
     }
 

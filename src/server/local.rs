@@ -196,7 +196,7 @@ impl Handler for Local {
                         let models = self.reqs.catalog_models();
                         Reply::json(StatusCode::OK, &CatalogList { models })
                     }
-                    Route::List => Reply::json(StatusCode::OK, &self.reqs.list_requests()),
+                    Route::List => self.list().await,
                     Route::Put => self.put(r).await,
                     Route::Get => self.get(r).await,
                     Route::Delete => self.delete(r).await,
@@ -235,9 +235,11 @@ impl Local {
         let name = r.path_value("name");
         let wait = r.query_get("wait");
         if wait.is_empty() {
-            return match self.reqs.request_status(name) {
-                Some(st) => Reply::json(StatusCode::OK, &st),
-                None => Reply::not_found(),
+            let (reqs, name) = (self.reqs.clone(), name.to_string());
+            return match tokio::task::spawn_blocking(move || reqs.request_status(&name)).await {
+                Ok(Some(st)) => Reply::json(StatusCode::OK, &st),
+                Ok(None) => Reply::not_found(),
+                Err(e) => Reply::error(&e.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
             };
         }
         let d = match parse_duration(&wait) {
@@ -268,6 +270,14 @@ impl Local {
             }
             // Not ready in time.
             Some(st) => Reply::json(StatusCode::GATEWAY_TIMEOUT, &st),
+        }
+    }
+
+    async fn list(&self) -> Reply {
+        let reqs = self.reqs.clone();
+        match tokio::task::spawn_blocking(move || reqs.list_requests()).await {
+            Ok(list) => Reply::json(StatusCode::OK, &list),
+            Err(e) => Reply::error(&e.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
 

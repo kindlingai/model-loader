@@ -451,6 +451,7 @@ pub struct Daemon {
     change: watch::Sender<u64>, // bumped on every status change
 
     states: Mutex<HashMap<String, Arc<RevisionState>>>, // see rev_state
+    state_load_mu: Mutex<()>, // orders state loads and retiring; see rev_state
 
     manifests: Arc<Flights<Arc<Manifest>>>, // see manifest
     relayed_calls: Arc<Flights<Option<server::RelayedHolder>>>, // see relayed_at
@@ -516,6 +517,7 @@ impl Daemon {
             }),
             change: watch::Sender::new(0),
             states: Mutex::default(),
+            state_load_mu: Mutex::new(()),
             manifests: Arc::default(),
             relayed_calls: Arc::default(),
             claims: Mutex::default(),
@@ -905,7 +907,7 @@ impl Daemon {
                 stale: false,
                 srcs: None,
             }),
-            twins: OnceLock::new(),
+            twins: tokio::sync::OnceCell::new(),
         });
         if !pull {
             let s = pass.discover().await;
@@ -1083,7 +1085,7 @@ struct Pass {
     pull: bool,
     files: usize,
     st: Mutex<PassState>,
-    twins: OnceLock<dedup::Twins>, // see dedup; read when first needed
+    twins: tokio::sync::OnceCell<dedup::Twins>, // see dedup; read when first needed
 }
 
 impl Pass {
@@ -1181,11 +1183,23 @@ impl Pass {
         let mut reused = false;
         let done = d.writing(&m.name, &m.revision, fm);
         if d.dedup && j.fneed.whole {
-            let twins = self.twins.get_or_init(|| d.twins()).clone();
-            match d
-                .reuse_held(&ctx, m, &self.manifest, j.fi, &self.rs, twins)
+            // The scan reads every manifest: off the async threads.
+            let twins = self
+                .twins
+                .get_or_try_init(|| {
+                    let d = d.clone();
+                    blocking(move || d.twins())
+                })
                 .await
-            {
+                .cloned();
+            let reuse = match twins {
+                Ok(twins) => {
+                    d.reuse_held(&ctx, m, &self.manifest, j.fi, &self.rs, twins)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            match reuse {
                 Ok(r) => reused = r,
                 Err(e) => err = Some(e),
             }

@@ -1,6 +1,6 @@
 # Every model the fleet may hold, each pinned to a revision (pin a commit for
 # a real deployment). Every box and the NAS use the same catalog. See
-# docs/design.md and internal/catalog for the schema.
+# docs/design.md and src/catalog for the schema.
 models:
   - name: glm-5.3-exlr8
     source:

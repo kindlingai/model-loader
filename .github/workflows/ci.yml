@@ -11,27 +11,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-
-      - name: gofmt
+      - name: install Rust
         run: |
-          fmt_out="$(gofmt -l .)"
-          if [ -n "$fmt_out" ]; then
-            echo "gofmt needs to be run on:"
-            echo "$fmt_out"
-            exit 1
-          fi
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
-      - name: build
-        run: go build ./...
+      - name: fmt
+        run: cargo fmt --check
 
-      - name: vet
-        run: go vet ./...
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: test
-        run: go test -race ./...
+        run: cargo nextest run --locked
+
+      # Debug builds skip the scale tests' time bounds; check them here.
+      - name: scale (release)
+        run: cargo nextest run --locked --cargo-profile release -E 'test(/scale_/)'
 
   deploy-manifests:
     runs-on: blacksmith-2vcpu-ubuntu-2204

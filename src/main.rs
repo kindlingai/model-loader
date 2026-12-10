@@ -12,11 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 // The daemon is ported separately; swap for `use model_loader::daemon;`.
-use cmd::daemon_standin as daemon;
 use cmd::flag::FlagSet;
 use cmd::gofmt::{errno_text, join, quote};
 use cmd::gonet::{listen_tcp, split_host_port};
 use cmd::local::{LOCAL_TOKEN_ENV, check_local, listen_local, local_token};
+use model_loader::daemon;
 use model_loader::discovery::{
     DEFAULT_MENTAT_URL, Discoverer, K8sDns, Mentat, MentatHolding, MentatRecord, Multi, Static,
 };

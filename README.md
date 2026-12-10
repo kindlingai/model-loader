@@ -85,17 +85,18 @@ To republish or backfill an existing `vX.Y.Z` tag manually, trigger
 ## Layout
 
 ```
-cmd/model-loader/   CLI entrypoint
-internal/catalog/   desired-state parsing (catalog.yaml)
-internal/store/     local content store, manifests, integrity, disk budget
-internal/source/    download sources (http, huggingface)
-internal/transfer/  resumable range-fetch engine
-internal/want/      what a node must hold: selection to needed segments
-internal/request/   named requests from local consumers (gr8), saved in the store
-internal/xxh64/     XXH64 (seed 0), for consumer range checksums
-internal/discovery/ peer discovery backends (static, k8s DNS, mentat)
-internal/server/    LAN-facing HTTP server (status/manifest/blob), local request API
-internal/daemon/    reconcile loop tying it together
+src/main.rs         CLI entrypoint (flags and listeners in src/cmd/)
+src/catalog/        desired-state parsing (catalog.yaml)
+src/store/          local content store, manifests, integrity, disk budget
+src/source/         download sources (http, huggingface)
+src/transfer/       resumable range-fetch engine
+src/want.rs         what a node must hold: selection to needed segments
+src/request.rs      named requests from local consumers (gr8), saved in the store
+src/xxh64.rs        XXH64 (seed 0), for consumer range checksums
+src/discovery/      peer discovery backends (static, k8s DNS, mentat)
+src/server/         LAN-facing HTTP server (status/manifest/blob), local request API
+src/daemon/         reconcile loop tying it together
+tests/interop/      Go<->Rust interop harness (needs a Go reference binary)
 deploy/k8s/         Kustomize manifests; examples/gr8 runs gr8 beside a peer
 deploy/compose/     docker-compose.yml; gr8.yml adds gr8 on the same box
 deploy/spark-os/    systemd unit, env template and gr8 compose override

@@ -3,9 +3,9 @@
 // Rust port with, byte for byte (status, every header but Date, body).
 //
 // An internal package cannot be imported from outside its module, so it
-// is run from a copy of the Go module:
+// is run from a copy of the Go module (b90cd2c, the last Go release):
 //
-//	cp -r ref-model-loader /tmp/ml-oracle  # without .git
+//	mkdir /tmp/ml-oracle && git archive b90cd2c | tar -x -C /tmp/ml-oracle
 //	mkdir /tmp/ml-oracle/cmd/oracle && cp main.go /tmp/ml-oracle/cmd/oracle/
 //	cd /tmp/ml-oracle && go run ./cmd/oracle > src/server/testdata/oracle.json
 //

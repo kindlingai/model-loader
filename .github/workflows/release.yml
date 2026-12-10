@@ -131,11 +131,13 @@ jobs:
         with:
           ref: ${{ needs.setup.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test -race ./...
+      - name: install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo nextest run --locked
 
   binaries:
     needs: [setup, test]
@@ -147,9 +149,9 @@ jobs:
         with:
           ref: ${{ needs.setup.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
+      # The static musl binaries come from the Dockerfile's `binary` target,
+      # cross-compiled with xx (ring needs a C toolchain for each target).
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build tarballs
         env:
           VERSION: ${{ needs.setup.outputs.version }}
@@ -159,9 +161,9 @@ jobs:
           for arch in amd64 arm64; do
             name="model-loader_${VERSION}_linux_${arch}"
             mkdir -p "build/$name"
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-              -ldflags "-s -w -X main.version=$VERSION" \
-              -o "build/$name/model-loader" ./cmd/model-loader
+            docker buildx build --platform "linux/$arch" --target binary \
+              --build-arg VERSION="$VERSION" \
+              --output "type=local,dest=build/$name" .
             cp README.md LICENSE "build/$name/"
             tar -C build -czf "dist/$name.tar.gz" "$name"
           done

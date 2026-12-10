@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/kindlingai/model-loader/compare/v0.1.13...v0.2.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* replace the Go model-loader with the Rust port ([#67](https://github.com/kindlingai/model-loader/issues/67))
+
+### Features
+
+* replace the Go model-loader with the Rust port ([#67](https://github.com/kindlingai/model-loader/issues/67)) ([5d0fdb7](https://github.com/kindlingai/model-loader/commit/5d0fdb7e50b637c36d615cc097bb72c414445774))
+
 ## [0.1.13](https://github.com/kindlingai/model-loader/compare/v0.1.12...v0.1.13) (2026-12-03)
 
 

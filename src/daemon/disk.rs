@@ -50,7 +50,7 @@ use futures_util::future::join_all;
 
 use super::peer::AVAILABILITY_TIMEOUT;
 use super::requests::resolve_each;
-use super::{Daemon, Error, io_err, lock};
+use super::{Daemon, Error, blocking, io_err, lock};
 use crate::catalog::Model;
 use crate::catalog::gofmt::os_error;
 use crate::logf;
@@ -371,12 +371,12 @@ impl Daemon {
             // twice.
             return Ok(room);
         }
-        let mut m = self.measure_locked();
+        let mut m = self.measure().await;
         if let Ok((used, need)) = m
             && used + need > self.disk_budget
         {
             self.free_locked(ctx, None).await;
-            m = self.measure_locked();
+            m = self.measure().await;
         }
         let (used, need) = match m {
             Ok(v) => v,
@@ -408,6 +408,14 @@ impl Daemon {
         }
     }
 
+    /// measure_locked, off the async threads. disk_mu is held.
+    async fn measure(&self) -> std::io::Result<(i64, i64)> {
+        let d = self.arc();
+        blocking(move || d.measure_locked())
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    }
+
     /// The store's use and what every reservation still has to fetch. What
     /// is still to fetch is read first: a segment that lands in between is
     /// then counted twice, never not at all. disk_mu is held.
@@ -432,8 +440,12 @@ impl Daemon {
     /// budget, or nothing more may be freed: first bytes no held segment
     /// covers, then victims, oldest use first. disk_mu is held.
     pub(super) async fn free_locked(&self, ctx: &Ctx, asked: Option<&mut Asked>) {
-        self.reclaim_locked();
-        if self.fits_locked() {
+        let d = self.arc();
+        let fits = blocking(move || {
+            d.reclaim_locked();
+            d.fits_locked()
+        });
+        if fits.await.unwrap_or(true) {
             return;
         }
         let vs = match self.victims(ctx, asked).await {
@@ -443,7 +455,8 @@ impl Daemon {
                 return;
             }
         };
-        self.evict_victims_locked(vs);
+        let d = self.arc();
+        let _ = blocking(move || d.evict_victims_locked(vs)).await;
     }
 
     /// The part of free_locked after the fleet has answered.
@@ -565,10 +578,13 @@ impl Daemon {
         // Eviction and the count after it share what the fleet said: the
         // pass asks each peer once.
         let mut asked = Asked::new();
-        if self.disk_budget > 0 && !self.fits_locked() {
-            self.free_locked(ctx, Some(&mut asked)).await;
+        if self.disk_budget > 0 {
+            let d = self.arc();
+            if !blocking(move || d.fits_locked()).await.unwrap_or(true) {
+                self.free_locked(ctx, Some(&mut asked)).await;
+            }
         }
-        let used = match self.measure_locked() {
+        let used = match self.measure().await {
             Ok((used, _)) => used,
             Err(e) => {
                 logf!("model-loader: disk use: {}", os_error(&e));
@@ -639,8 +655,15 @@ impl Daemon {
         ctx: &Ctx,
         mut asked: Option<&mut Asked>,
     ) -> Result<Vec<Victim>, Error> {
-        let pins = self.pins()?;
-        let refs = self.store.revisions().map_err(|e| io_err(&e))?;
+        // The store is read off the async threads; only the fleet's answers
+        // are awaited here.
+        let d = self.arc();
+        let (pins, refs) = blocking(move || -> Result<_, Error> {
+            let pins = d.pins()?;
+            let refs = d.store.revisions().map_err(|e| io_err(&e))?;
+            Ok((Arc::new(pins), refs))
+        })
+        .await??;
         let mut out: Vec<Victim> = Vec::new();
         for r in refs {
             let Some(m) = self.catalog_model(&r.model, &r.revision) else {
@@ -649,23 +672,11 @@ impl Daemon {
             if let Some(None) = pins.get(&want::key(&r.model, &r.revision)) {
                 continue;
             }
-            let Ok(mf) = self.store.load_manifest(&r.model, &r.revision) else {
+            let (d, pins) = (self.arc(), pins.clone());
+            let mut mine = blocking(move || d.held_victims(&r, &pins)).await??;
+            let Some(mf) = mine.first().map(|v| v.mf.clone()) else {
                 continue;
             };
-            let mf = Arc::new(mf);
-            let rs = self.rev_state(&mf).map_err(|e| io_err(&e))?;
-            let mut mine = Vec::new();
-            for (fi, fm) in mf.files.iter().enumerate() {
-                let pin = pinned(&pins, &mf, fm);
-                for v in held_chunks(&mf, &rs, fi, Some(&|i| !pin(i))) {
-                    if !self.in_use(&v) {
-                        mine.push(v);
-                    }
-                }
-            }
-            if mine.is_empty() {
-                continue;
-            }
             if !self.can_refetch(&m) {
                 let key = want::key(&m.name, &m.revision);
                 let cached = asked.as_ref().and_then(|a| a.get(&key).cloned());
@@ -697,17 +708,40 @@ impl Daemon {
             }
             out.extend(mine);
         }
-        out.sort_by(|a, b| {
-            a.used
-                .cmp(&b.used)
-                .then_with(|| {
-                    want::key(&a.mf.model, &a.mf.revision)
-                        .cmp(&want::key(&b.mf.model, &b.mf.revision))
-                })
-                .then_with(|| a.fm().path.cmp(&b.fm().path))
-                .then_with(|| a.chunk.cmp(&b.chunk))
-        });
-        Ok(out)
+        blocking(move || {
+            out.sort_by(|a, b| {
+                a.used
+                    .cmp(&b.used)
+                    .then_with(|| {
+                        want::key(&a.mf.model, &a.mf.revision)
+                            .cmp(&want::key(&b.mf.model, &b.mf.revision))
+                    })
+                    .then_with(|| a.fm().path.cmp(&b.fm().path))
+                    .then_with(|| a.chunk.cmp(&b.chunk))
+            });
+            out
+        })
+        .await
+    }
+
+    /// The held chunks of r that pins leaves and nothing uses; none for a
+    /// revision with no manifest. Blocking.
+    fn held_victims(&self, r: &RevisionRef, pins: &Pins) -> Result<Vec<Victim>, Error> {
+        let Ok(mf) = self.store.load_manifest(&r.model, &r.revision) else {
+            return Ok(Vec::new());
+        };
+        let mf = Arc::new(mf);
+        let rs = self.rev_state(&mf).map_err(|e| io_err(&e))?;
+        let mut mine = Vec::new();
+        for (fi, fm) in mf.files.iter().enumerate() {
+            let pin = pinned(pins, &mf, fm);
+            for v in held_chunks(&mf, &rs, fi, Some(&|i| !pin(i))) {
+                if !self.in_use(&v) {
+                    mine.push(v);
+                }
+            }
+        }
+        Ok(mine)
     }
 
     /// Whether this node can fetch m from its origin.
@@ -898,26 +932,34 @@ impl Daemon {
     /// file), and removes one once nothing of it is held here. disk_mu is
     /// held.
     pub(super) async fn retire_locked(&self, ctx: &Ctx) {
-        let refs = match self.store.revisions() {
-            Ok(r) => r,
-            Err(e) => {
+        // The store is read and written off the async threads; only the
+        // fleet's answers are awaited here.
+        let d = self.arc();
+        let refs = match blocking(move || d.store.revisions()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 logf!("model-loader: list revisions: {}", os_error(&e));
                 return;
             }
+            Err(_) => return,
         };
         for r in refs {
             if self.cataloged(&r.model, &r.revision) || self.named_locally(&r) {
                 continue;
             }
-            let Ok(mf) = self.store.load_manifest(&r.model, &r.revision) else {
-                continue; // a download that never finished; see below.
-            };
-            let mf = Arc::new(mf);
-            let Ok(rs) = self.rev_state(&mf) else {
+            let (d, model, revision) = (self.arc(), r.model.clone(), r.revision.clone());
+            let loaded = blocking(move || {
+                // None: a download that never finished; see below.
+                let mf = Arc::new(d.store.load_manifest(&model, &revision).ok()?);
+                let rs = d.rev_state(&mf).ok()?;
+                Some((mf, rs))
+            });
+            let Ok(Some((mf, rs))) = loaded.await else {
                 continue;
             };
             let answers = self.ask_peers(ctx, &r.model, &r.revision, Some(&mf)).await;
-            self.retire_one_locked(&r, &mf, &rs, &answers);
+            let d = self.arc();
+            let _ = blocking(move || d.retire_one_locked(&r, &mf, &rs, &answers)).await;
         }
     }
 
@@ -967,9 +1009,11 @@ impl Daemon {
         }
         let paths: Vec<&str> = mf.files.iter().map(|fm| fm.path.as_str()).collect();
         rs.close(); // no save put off for later may write it back.
+        let load = lock(&self.state_load_mu); // no rev_state load in between
         let res = self.store.remove_revision(&r.model, &r.revision, &paths);
         // Closed, rs saves nothing more: load it again if needed.
         lock(&self.states).remove(&want::key(&r.model, &r.revision));
+        drop(load);
         match res {
             Err(e) => logf!(
                 "model-loader: remove retired {}@{}: {}",

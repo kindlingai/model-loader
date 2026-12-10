@@ -21,6 +21,8 @@ base64 = "0.22"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
+# k8s discovery: a DNS client, since musl getaddrinfo returns at most 48 addresses.
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }

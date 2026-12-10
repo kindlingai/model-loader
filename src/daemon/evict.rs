@@ -30,7 +30,7 @@ use super::{Daemon, Error, blocking, io_err, lock};
 use crate::catalog::Model;
 use crate::catalog::gofmt::os_error;
 use crate::logf;
-use crate::server::{self, DiskStatus, SegmentsResponse};
+use crate::server::{self, CatalogModel, DiskStatus, SegmentsResponse};
 use crate::store::{FileManifest, Manifest, RevisionRef, RevisionState, runs};
 use crate::transfer::Ctx;
 use crate::want::{self, Need};
@@ -766,6 +766,10 @@ pub(super) fn holds<'a>(
 impl server::Cataloger for Daemon {
     fn cataloged(&self, model: &str, revision: &str) -> bool {
         Daemon::cataloged(self, model, revision)
+    }
+
+    fn catalog_models(&self) -> Vec<CatalogModel> {
+        Daemon::catalog_models(self)
     }
 }
 

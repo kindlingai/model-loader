@@ -48,6 +48,19 @@ impl Server {
             Ok(m) => m,
             Err(_) => return self.relay_or_not_found(r, model, revision, rel_path).await,
         };
+        self.blob_of(r, manifest, rel_path, done).await
+    }
+
+    /// Serves `rel_path` from `manifest`, honoring Range requests, pull-through,
+    /// and relay rules.
+    pub(super) async fn blob_of(
+        &self,
+        r: &Request,
+        manifest: Manifest,
+        rel_path: &str,
+        done: &mut Option<OnDrop>,
+    ) -> Reply {
+        let (model, revision) = (manifest.model.as_str(), manifest.revision.as_str());
         let Some(fm) = manifest.find(rel_path).cloned() else {
             return self.relay_or_not_found(r, model, revision, rel_path).await;
         };

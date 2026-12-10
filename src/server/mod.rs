@@ -29,6 +29,7 @@ use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog::nullable;
 use crate::request::gotime;
@@ -174,6 +175,11 @@ pub struct DiskStatus {
 pub trait Cataloger {
     /// Whether the catalog names model@revision.
     fn cataloged(&self, model: &str, revision: &str) -> bool;
+
+    /// The catalog's models, for finding an entry by its source.
+    fn catalog_models(&self) -> Vec<CatalogModel> {
+        Vec::new()
+    }
 }
 
 /// Tracks ranges currently being served so eviction skips them and prefers
@@ -432,25 +438,34 @@ impl Server {
         if !valid_model(model) || !valid_revision(revision) {
             return Reply::error("invalid model or revision", StatusCode::BAD_REQUEST);
         }
-        let mut m = self.load_manifest(model, revision).await.ok();
-        if m.is_none()
-            && let Some(p) = &self.puller
-        {
-            match p.manifest(&r.cancel, model, revision).await {
-                Ok(pm) => {
-                    if pm.model == model && pm.revision == revision && pm.validate().is_ok() {
-                        m = Some(pm);
-                    } else {
-                        return Reply::error("invalid manifest", StatusCode::BAD_GATEWAY);
-                    }
-                }
-                Err(e) if e.is_not_pullable() => {}
-                Err(e) => return Reply::error(&e.to_string(), StatusCode::BAD_GATEWAY),
-            }
+        match self.manifest_or_pull(&r.cancel, model, revision).await {
+            Ok(Some(m)) => Reply::json(StatusCode::OK, &m),
+            Ok(None) => Reply::not_found(),
+            Err(e) => Reply::error(&e.to_string(), StatusCode::BAD_GATEWAY),
         }
-        match m {
-            Some(m) => Reply::json(StatusCode::OK, &m),
-            None => Reply::not_found(),
+    }
+
+    /// The manifest for `model@revision`: the store's, or on a root the one
+    /// it publishes. `Ok(None)` if there is neither.
+    async fn manifest_or_pull(
+        &self,
+        cancel: &CancellationToken,
+        model: &str,
+        revision: &str,
+    ) -> Result<Option<Manifest>, Error> {
+        if let Ok(m) = self.load_manifest(model, revision).await {
+            return Ok(Some(m));
+        }
+        let Some(p) = &self.puller else {
+            return Ok(None);
+        };
+        match p.manifest(cancel, model, revision).await {
+            Ok(pm) if pm.model == model && pm.revision == revision && pm.validate().is_ok() => {
+                Ok(Some(pm))
+            }
+            Ok(_) => Err(Error::other("invalid manifest")),
+            Err(e) if e.is_not_pullable() => Ok(None),
+            Err(e) => Err(e),
         }
     }
 

@@ -81,3 +81,21 @@ async fn blob_claims_run() {
         "claim is not the segment's sha256"
     );
 }
+
+// A bitmap decodes whether its base64 is plain, JSON-escaped or broken
+// into lines, as Go's encoding/json reads a []byte.
+#[test]
+fn segments_bits_decode() {
+    let want: Vec<u8> = (0..=255).collect();
+    let plain = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &want);
+    assert!(plain.contains('/'), "test needs a '/' to escape");
+    let escaped = plain.replace('/', "\\/");
+    let lines = format!("{}\\r\\n{}", &plain[..76], &plain[76..]);
+    for b64 in [plain.clone(), escaped, lines] {
+        let json = format!(r#"{{"segments":2048,"bits":"{b64}"}}"#);
+        let fs: FileSegments = serde_json::from_str(&json).expect(&json);
+        assert_eq!(fs.bits.as_deref(), Some(&want[..]), "{json}");
+    }
+    let fs: FileSegments = serde_json::from_str(r#"{"segments":1,"bits":null}"#).unwrap();
+    assert_eq!(fs.bits, None);
+}

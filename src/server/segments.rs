@@ -263,12 +263,15 @@ fn serialize_bits<S: Serializer>(b: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::
 
 /// A Go `[]byte`: base64, or null for nil.
 fn deserialize_bits<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+    // Copied a second time only to drop line breaks, which Go's decoder
+    // skips.
     match Option::<String>::deserialize(d)? {
         None => Ok(None),
-        Some(s) => {
+        Some(s) if s.contains(['\r', '\n']) => {
             let s: String = s.chars().filter(|c| *c != '\r' && *c != '\n').collect();
             STANDARD.decode(s).map(Some).map_err(de::Error::custom)
         }
+        Some(s) => STANDARD.decode(s).map(Some).map_err(de::Error::custom),
     }
 }
 

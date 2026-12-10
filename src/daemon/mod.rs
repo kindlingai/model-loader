@@ -36,6 +36,8 @@ mod pull_workers_test;
 #[cfg(test)]
 mod rate_test;
 #[cfg(test)]
+mod relay_test;
+#[cfg(test)]
 mod review_pullchunk_test;
 #[cfg(test)]
 mod review_pulldup_test;

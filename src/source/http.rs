@@ -1,6 +1,4 @@
-//! A model from a plain HTTP(S) file tree (Go `http.go`). It expects a
-//! `manifest.json` at the source URL describing the files, since plain HTTP
-//! has no directory listing convention to rely on.
+//! Plain HTTP(S) file-tree source expecting a `manifest.json` at the base URL.
 
 use std::sync::Arc;
 
@@ -38,7 +36,7 @@ struct HttpManifestFile {
     sha256: String,
 }
 
-/// Parses a URL for a request, with Go's `url.Error` text on failure.
+/// Parses an origin URL, returning a formatted source error on failure.
 pub(super) fn parse_url(u: &str) -> Result<Url, Error> {
     Url::parse(u).map_err(|e| Error::other(format!("parse {}: {e}", quote(u))))
 }
@@ -93,15 +91,20 @@ impl HttpSource {
         offset: i64,
         length: i64,
     ) -> Result<Body, Error> {
+        if offset < 0 {
+            return Err(Error::other(format!(
+                "http source: invalid negative byte range offset {offset}"
+            )));
+        }
         let u = join_url_path(&m.source.url, path);
         let url = parse_url(&u)?;
         let ranged = offset > 0 || length > 0;
         let mut headers = HeaderMap::new();
         if ranged {
+            let hdr = range_header(offset, length)?;
             headers.insert(
                 RANGE,
-                HeaderValue::from_str(&range_header(offset, length))
-                    .expect("a range header is ASCII"),
+                HeaderValue::from_str(&hdr).expect("a range header is ASCII"),
             );
         }
         let resp = self

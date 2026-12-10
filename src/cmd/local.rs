@@ -1,60 +1,69 @@
-//! The local request API's listener (`-local-listen`) and its health check
-//! (`-check`): a unix socket guarded by a lock file, or TCP with a token.
+//! Local request API listener (`--local-listen`) and health probe (`check`):
+//! either a Unix domain socket guarded by a lock file, or TCP with a bearer token.
 
 use std::fs::File;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Empty;
 use hyper_util::rt::TokioIo;
+use model_loader::env::local_token;
 use model_loader::server::{self, Handler};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::gofmt::{errno_text, join};
-use super::gonet;
+use super::net::{self, errno_text};
 
-/// Names the environment variable holding the local API's token. It is
-/// read from the environment, like HF_TOKEN, to keep it out of argv.
-/// Unset: the local API has no authentication.
-pub const LOCAL_TOKEN_ENV: &str = "MODEL_LOADER_LOCAL_TOKEN";
-
-/// The local API's token, trimmed; empty if unset.
-pub fn local_token() -> String {
-    std::env::var_os(LOCAL_TOKEN_ENV)
-        .map(|v| v.to_string_lossy().trim().to_string())
-        .unwrap_or_default()
-}
-
-/// Bounds `-check`, so a wedged daemon fails a health check rather than
-/// hanging it.
+/// Timeout for `model-loader check`.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The URL `-check` asks for, as Go's client errors quote it.
+/// Request URL label reported in probe errors.
 const CHECK_URL: &str = "http://local/requests";
 
-/// `addr` as `-local-listen` takes it: `Some(path)` for `unix:PATH`, PATH
-/// relative to `store_dir` unless absolute; `None` for TCP.
-fn unix_path(addr: &str, store_dir: &str) -> Option<String> {
-    let path = addr.strip_prefix("unix:")?;
-    Some(if path.starts_with('/') {
-        path.to_string()
-    } else {
-        join(store_dir, path)
-    })
+/// Aborts a spawned task if dropped before completion.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
-/// Asks the local request API at `addr` (as `-local-listen` takes it, a
-/// relative unix path being under `store_dir`) for its request list, with
-/// the token if one is set, and returns Ok if it answers 200. It proves
-/// more than a TCP check of `-listen` can: that the socket a consumer uses
-/// is there, is not stale, and is served.
+/// Resolves `unix:PATH` relative to `store_dir` unless absolute; returns `None` for TCP.
+fn unix_path(addr: &str, store_dir: &str) -> Option<String> {
+    let path = addr.strip_prefix("unix:")?;
+    if path.starts_with('/') || store_dir.is_empty() {
+        Some(path.to_string())
+    } else {
+        Some(
+            Path::new(store_dir)
+                .join(path)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
+/// Probes the local request API at `addr` using `MODEL_LOADER_LOCAL_TOKEN` if set.
 pub async fn check_local(addr: &str, store_dir: &str) -> Result<(), String> {
     let token = local_token();
+    check_local_with_token(addr, store_dir, &token).await
+}
+
+/// Probes the local request API at `addr` with an explicit bearer `token`
+/// (empty for unauthenticated probes), returning `Ok(())` on HTTP 200.
+pub async fn check_local_with_token(
+    addr: &str,
+    store_dir: &str,
+    token: &str,
+) -> Result<(), String> {
     let path = unix_path(addr, store_dir);
     let get = async {
         match &path {
@@ -62,16 +71,15 @@ pub async fn check_local(addr: &str, store_dir: &str) -> Result<(), String> {
                 let c = UnixStream::connect(path)
                     .await
                     .map_err(|e| format!("dial unix {path}: connect: {}", errno_text(&e)))?;
-                get_requests(c, &token).await
+                get_requests(c, token).await
             }
-            None => get_requests(gonet::dial_tcp(addr).await?, &token).await,
+            None => get_requests(net::dial_tcp(addr).await?, token).await,
         }
     };
     let status = match tokio::time::timeout(CHECK_TIMEOUT, get).await {
         Err(_) => {
             return Err(format!(
-                "check {addr}: Get \"{CHECK_URL}\": context deadline exceeded \
-                 (Client.Timeout exceeded while awaiting headers)"
+                "check {addr}: Get \"{CHECK_URL}\": context deadline exceeded"
             ));
         }
         Ok(Err(e)) => return Err(format!("check {addr}: Get \"{CHECK_URL}\": {e}")),
@@ -83,8 +91,7 @@ pub async fn check_local(addr: &str, store_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Sends `GET /requests` on `io` and returns the response's status code
-/// and Go's `resp.Status` text ("401 Unauthorized").
+/// Issues `GET /requests` over `io` and returns `(status_code, status_line)`.
 async fn get_requests<S>(io: S, token: &str) -> Result<(u16, String), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -99,15 +106,13 @@ where
     let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
         .map_err(hyper_err)?;
-    let conn = tokio::spawn(conn);
+    let _conn = AbortOnDrop(tokio::spawn(conn));
     let mut req = http::Request::get("/requests").header(http::header::HOST, "local");
     if !token.is_empty() {
         req = req.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
     }
     let req = req.body(Empty::<Bytes>::new()).map_err(|e| e.to_string())?;
-    let resp = send.send_request(req).await.map_err(hyper_err);
-    conn.abort();
-    let resp = resp?;
+    let resp = send.send_request(req).await.map_err(hyper_err)?;
     let code = resp.status();
     let reason = resp
         .extensions()
@@ -118,17 +123,16 @@ where
     Ok((code.as_u16(), format!("{} {reason}", code.as_u16())))
 }
 
-/// Where the local request API listens.
+/// Listener for the local request API.
 pub enum LocalListener {
-    /// A TCP host:port.
+    /// TCP `host:port`.
     Tcp(TcpListener),
-    /// A unix socket and the lock on it.
+    /// Unix socket with its exclusive lock file.
     Unix(LockedListener),
 }
 
 impl LocalListener {
-    /// The address as Go's `ln.Addr()` prints it: the socket's path, or
-    /// ip:port.
+    /// Human-readable bound address (socket path or `ip:port`).
     pub fn addr(&self) -> String {
         match self {
             LocalListener::Tcp(ln) => ln.local_addr().map(|a| a.to_string()).unwrap_or_default(),
@@ -136,26 +140,22 @@ impl LocalListener {
         }
     }
 
-    /// Serves `h` until the future is dropped (Go's `Serve`, then `Close`).
-    /// A socket is removed and its lock released when serving ends.
-    pub async fn serve(self, h: Arc<dyn Handler>) -> std::io::Result<()> {
+    /// Serves `h` until `stop` is cancelled. For Unix sockets, unlinks the
+    /// socket and releases the lock file when serving finishes.
+    pub async fn serve(self, h: Arc<dyn Handler>, stop: CancellationToken) -> io::Result<()> {
         match self {
-            LocalListener::Tcp(ln) => server::serve_tcp(ln, h, CancellationToken::new()).await,
+            LocalListener::Tcp(ln) => server::serve_tcp(ln, h, stop).await,
             LocalListener::Unix(mut l) => {
                 let Some(ln) = l.ln.take() else {
                     return Ok(());
                 };
-                // l (the unlink and the lock) is dropped after the serving
-                // future, which owns the listener.
-                server::serve_unix(ln, h, CancellationToken::new()).await
+                server::serve_unix(ln, h, stop).await
             }
         }
     }
 }
 
-/// A unix socket listener that holds an exclusive lock on `PATH.lock`
-/// while it is open. Dropping it closes the socket, removes its path (as
-/// Go's `UnixListener.Close`), then releases the lock.
+/// Unix socket listener holding an exclusive `flock` on `PATH.lock` until dropped.
 pub struct LockedListener {
     ln: Option<UnixListener>,
     path: String,
@@ -164,13 +164,11 @@ pub struct LockedListener {
 }
 
 impl LockedListener {
-    /// The listener, while it has not been handed to [`LocalListener::serve`].
     #[cfg(test)]
     pub fn listener(&self) -> Option<&UnixListener> {
         self.ln.as_ref()
     }
 
-    /// Go's `SetUnlinkOnClose`: whether dropping it removes the socket.
     #[cfg(test)]
     pub fn set_unlink_on_close(&mut self, unlink: bool) {
         self.unlink = unlink;
@@ -187,20 +185,27 @@ impl Drop for LockedListener {
     }
 }
 
-/// Listens on `addr` for the local request API: `unix:PATH` is a unix
-/// socket, PATH relative to `store_dir` unless absolute; anything else is a
-/// TCP host:port.
-///
-/// For a socket, an exclusive lock on PATH.lock is taken first and held
-/// until the listener closes, so two processes starting at once cannot both
-/// remove and bind the path. With the lock held, a socket left by an
-/// earlier run is removed, but only a socket that nothing answers on: a
-/// path that is not a socket, or one an older model-loader without the
-/// lock is serving, is an error. The socket is mode 0660, so the owner and
-/// its group (the consumer's, in a deployment) can use it.
+/// Acquires a non-blocking exclusive `flock` on `fd`, retrying on `EINTR`.
+fn flock_exclusive_nb(fd: i32) -> io::Result<()> {
+    loop {
+        // SAFETY: `fd` is owned by the caller's open `File`.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Binds the local request API on `addr`: `unix:PATH` (relative to `store_dir`
+/// unless absolute) or TCP `host:port`.
 pub async fn listen_local(addr: &str, store_dir: &str) -> Result<LocalListener, String> {
     let Some(path) = unix_path(addr, store_dir) else {
-        return gonet::listen_tcp(addr).await.map(LocalListener::Tcp);
+        return net::listen_tcp(addr).await.map(LocalListener::Tcp);
     };
     let lock_path = format!("{path}.lock");
     let lock = std::fs::OpenOptions::new()
@@ -211,9 +216,14 @@ pub async fn listen_local(addr: &str, store_dir: &str) -> Result<LocalListener, 
         .mode(0o600)
         .open(&lock_path)
         .map_err(|e| format!("local api: open {lock_path}: {}", errno_text(&e)))?;
-    // SAFETY: flock on a file descriptor this function owns.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(format!("local api: {path} is in use by another process"));
+    if let Err(e) = flock_exclusive_nb(lock.as_raw_fd()) {
+        if e.kind() == io::ErrorKind::WouldBlock
+            || e.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || e.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Err(format!("local api: {path} is in use by another process"));
+        }
+        return Err(format!("local api: lock {lock_path}: {}", errno_text(&e)));
     }
     let ln = listen_socket(&path).await?;
     Ok(LocalListener::Unix(LockedListener {
@@ -224,26 +234,36 @@ pub async fn listen_local(addr: &str, store_dir: &str) -> Result<LocalListener, 
     }))
 }
 
-/// Removes a stale socket at `path` and listens there, mode 0660.
+/// Binds a mode-0660 Unix socket at `path`, unlinking a stale socket only when
+/// connecting to it fails with `ConnectionRefused`.
 async fn listen_socket(path: &str) -> Result<UnixListener, String> {
     if let Ok(info) = std::fs::symlink_metadata(path) {
         if !info.file_type().is_socket() {
             return Err(format!("local api: {path} exists and is not a socket"));
         }
-        let dial = tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await;
-        if let Ok(Ok(c)) = dial {
-            drop(c);
-            return Err(format!("local api: {path} is in use by another process"));
+        match tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await {
+            Ok(Ok(c)) => {
+                drop(c);
+                return Err(format!("local api: {path} is in use by another process"));
+            }
+            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(path).map_err(|e| {
+                    format!(
+                        "local api: remove stale socket: remove {path}: {}",
+                        errno_text(&e)
+                    )
+                })?;
+            }
+            Ok(Err(e)) => {
+                return Err(format!("local api: probe {path}: {}", errno_text(&e)));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "local api: probe {path}: timed out; refusing to remove socket"
+                ));
+            }
         }
-        std::fs::remove_file(path).map_err(|e| {
-            format!(
-                "local api: remove stale socket: remove {path}: {}",
-                errno_text(&e)
-            )
-        })?;
     }
-    // The mode is set before anything is served on it. (The umask is not
-    // changed for this: it is the whole process's, and stays 022.)
     let ln = UnixListener::bind(path)
         .map_err(|e| format!("local api: listen unix {path}: bind: {}", errno_text(&e)))?;
     if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)) {

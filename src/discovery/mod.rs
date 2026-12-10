@@ -1,11 +1,6 @@
-//! Port of the Go package `internal/discovery`: finds other model-loader nodes on the LAN.
-//!
-//! Each deployment target has its own natural answer (a fixed list for compose, a headless
-//! Service's DNS for Kubernetes, mentat's peer table for kindling-spark-os), so discovery is a
-//! small trait with one implementation per backend rather than a single mechanism every
-//! deployment has to bend to fit.
+//! Peer discovery backends: static list, Kubernetes headless Service DNS,
+//! Mentat peer table, and multi-backend union.
 
-mod gourl;
 mod k8s;
 mod mentat;
 mod multi;
@@ -25,28 +20,26 @@ pub use mentat::{DEFAULT_MENTAT_URL, MENTAT_RECORD_NAME, Mentat, MentatHolding, 
 pub use multi::Multi;
 pub use r#static::Static;
 
-/// A boxed, sendable future, as [`Discoverer::peers`] returns.
+/// Boxed `Send` future returned by [`Discoverer::peers`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// How this node reaches a peer, as far as the backend knows (Go: `Peer.Link`).
+/// Link classification for reaching a peer.
 ///
-/// A node ranks a relay (see docs/design.md, "Relay") after the holders it reaches at a
-/// preferred address or does not know how it reaches, and before those it reaches at
-/// [`Link::Other`].
+/// Relays rank after holders reached over [`Link::Preferred`] or
+/// [`Link::Unknown`], and before holders reached over [`Link::Other`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Link {
-    /// Unknown (Go `""`).
+    /// Link class not known.
     #[default]
     Unknown,
-    /// An address with a preferred tag (such as connectx), probed direct (Go `LinkPreferred`).
+    /// Address carrying a preferred tag (such as `connectx`) with a direct probe.
     Preferred,
-    /// An address with no preferred tag, at a box whose addresses are tagged: the LAN, when
-    /// the box has a fabric address this node cannot reach (Go `LinkOther`).
+    /// Non-preferred address at a peer that publishes tagged addresses.
     Other,
 }
 
 impl Link {
-    /// The Go string for the class: `""`, `"preferred"` or `"other"`.
+    /// Wire/status string for the link class: `""`, `"preferred"`, or `"other"`.
     pub fn as_str(self) -> &'static str {
         match self {
             Link::Unknown => "",
@@ -56,17 +49,17 @@ impl Link {
     }
 }
 
-/// One other node's address, as "host:port", and how this node reaches it.
+/// Another node's `host:port` address and link class.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Peer {
-    /// "host:port".
+    /// `"host:port"` (IPv6 hosts bracketed).
     pub addr: String,
     /// How this node reaches the peer at `addr`.
     pub link: Link,
 }
 
 impl Peer {
-    /// A peer at `addr` with an unknown link.
+    /// Creates a peer at `addr` with [`Link::Unknown`].
     pub fn new(addr: impl Into<String>) -> Peer {
         Peer {
             addr: addr.into(),
@@ -75,7 +68,7 @@ impl Peer {
     }
 }
 
-/// A discovery error. Its text is what the Go implementation would print.
+/// A discovery error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     msg: String,
@@ -97,13 +90,12 @@ impl Error {
         }
     }
 
-    /// An error with text `msg`, for a [`Discoverer`] implemented outside
-    /// this module (Go's interface takes any `error`).
+    /// Creates an error with message `msg` for external [`Discoverer`] implementations.
     pub fn other(msg: impl Into<String>) -> Error {
         Error::new(msg.into())
     }
 
-    /// Whether the call ended because its cancellation token fired (Go `context.Canceled`).
+    /// Whether the discovery call stopped because its cancellation token fired.
     pub fn is_canceled(&self) -> bool {
         self.canceled
     }
@@ -117,19 +109,16 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Lists the currently known peers.
-///
-/// Implementations may cache or re-resolve on every call; callers should treat the result as a
-/// snapshot that can change between calls, not a stable membership list.
+/// Lists currently known peers.
 pub trait Discoverer: Send + Sync {
-    /// The peers known now. `cancel` ends the caller's wait (Go `ctx`).
+    /// Returns a snapshot of known peers, stopping early if `cancel` fires.
     fn peers<'a>(
         &'a self,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Vec<Peer>, Error>>;
 }
 
-/// Go `net.JoinHostPort`: brackets a host with a colon in it.
+/// Joins `host` and `port`, bracketing IPv6 literals containing `:`.
 fn join_host_port(host: &str, port: impl fmt::Display) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")

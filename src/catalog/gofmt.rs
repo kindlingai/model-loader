@@ -1,9 +1,8 @@
-//! Small helpers that write errors the way the Go implementation does, so
-//! error text anyone can observe stays the same.
+//! Compact string quoting and OS error formatting helpers.
 
 use std::fmt::Write as _;
 
-/// Go's `%q` of a string (`strconv.Quote`).
+/// Double-quoted string escaping for diagnostic messages.
 pub fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');

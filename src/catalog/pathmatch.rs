@@ -1,17 +1,16 @@
-//! Go's `path.Match`, byte for byte: the glob rules of selections, requests
-//! and `segment_sizes` are part of the store and wire contract.
+//! Shell-style single-segment path glob matching for selections, requests,
+//! and `segment_sizes` rules.
 
-/// Go's `path.ErrBadPattern` text.
+/// Returned when a glob pattern is malformed.
 pub const ERR_BAD_PATTERN: &str = "syntax error in pattern";
 
-/// The Unicode replacement character Go's `utf8.RuneError` is.
+/// Unicode replacement character used for invalid UTF-8 sequences.
 const RUNE_ERROR: u32 = 0xFFFD;
 
-/// Reports whether `name` matches the shell pattern, as Go's `path.Match`:
-/// `*` matches any run of non-`/` characters, `?` one non-`/` character,
-/// `[...]` a character class (`^` negates, `lo-hi` ranges), and `\` escapes
-/// the next character. The only error is [`ERR_BAD_PATTERN`], for a
-/// malformed pattern.
+/// Reports whether `name` matches the shell pattern: `*` matches any run of
+/// non-`/` characters, `?` matches one non-`/` character, `[...]` matches a
+/// character class (`^` negates, `lo-hi` ranges), and `\` escapes the next
+/// character. Returns [`ERR_BAD_PATTERN`] for a malformed pattern.
 pub fn path_match(pattern: &str, name: &str) -> Result<bool, &'static str> {
     let mut pattern = pattern.as_bytes();
     let mut name = name.as_bytes();

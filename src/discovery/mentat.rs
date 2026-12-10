@@ -1,61 +1,52 @@
-//! Port of `mentat.go`: peers from the local mentatd's peer table, and this box's record there.
+//! Mentat peer discovery and node record publication.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use reqwest::{Method, Response};
+use reqwest::{Method, Response, Url};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::gourl::{GoAddr, Url, quote};
 use super::{BoxFuture, Discoverer, Error, Link, Peer, join_host_port};
+use crate::catalog::gofmt::quote;
 
-/// Where mentatd serves its HTTP side port on every kindling-spark-os box (mentat daemon
-/// --http-port, default 6380).
+/// Default local `mentatd` HTTP endpoint.
 pub const DEFAULT_MENTAT_URL: &str = "http://127.0.0.1:6380";
 
-/// Bounds the /status answer read. A peer row is a few KiB (its addresses and probe table), so
-/// this is room for hundreds of boxes; a larger answer is refused rather than read into memory.
+/// Maximum `/status` response body size accepted from `mentatd` (16 MiB).
 const MENTAT_STATUS_LIMIT: usize = 16 << 20;
 
-/// How long one /status answer serves every caller. The daemon asks for peers once per model
-/// and per pull, so dozens of calls can come at once; mentatd answers each on its own thread
-/// under its one state lock, so they share one fetch and its answer for this long.
+/// Cache TTL for a single `/status` snapshot shared across overlapping callers.
 const MENTAT_TTL: Duration = Duration::from_secs(1);
 
-/// Bounds one /status call. mentatd is on this box and answers from memory, so a slow answer
-/// means it is wedged, and the caller is better off with an error than waiting.
+/// Overall timeout for one `/status` fetch (including candidate probing) or record write.
 const MENTAT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Bounds one connection attempt to a candidate address.
+/// Timeout for one TCP probe attempt against a peer candidate address.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How long the address found for a box serves before it is tried again.
+/// Cache TTL for a peer's probed reachable address.
 const PROBE_TTL: Duration = Duration::from_secs(30);
 
-/// The name model-loader publishes its record under in mentatd, PUT /records/model-loader.
+/// Maximum number of candidate addresses probed per peer in one fetch.
+const MAX_PROBE_CANDIDATES: usize = 8;
+
+/// Record key published under `PUT /records/<name>` in `mentatd`.
 pub const MENTAT_RECORD_NAME: &str = "model-loader";
 
-/// Opens a TCP connection to "host:port" within the timeout, and closes it (Go `net.DialTimeout`).
+/// Opens a TCP connection to `"host:port"` within `timeout` and closes it immediately.
 type DialFn = Arc<dyn Fn(String, Duration) -> BoxFuture<'static, io::Result<()>> + Send + Sync>;
 
-/// Discovers peers from the local mentatd's peer table, on kindling-spark-os, where mentatd
-/// already finds the other boxes on the LAN.
+/// Discovers peers from `mentatd`'s `GET /status` table and publishes this
+/// node's holdings record via `PUT /records/model-loader`.
 ///
-/// It reads mentatd's GET /status: callers that overlap share one fetch, and its answer serves
-/// for a second after it arrives. So a box mentatd finds dead drops out once a fetch begun
-/// after that has ended: within a second plus a fetch's time, at most 5 s.
-///
-/// Each box's model-loader publishes its port in a record through its own mentatd (see
-/// [`Mentat::publish`]), and a box with no record, such as one whose mentatd predates records,
-/// is taken to listen on the default port. A box with several addresses is reached at the first
-/// that takes a connection on it. Addresses with a preferred tag go first (see [`Mentat::new`]).
-///
-/// Cloning is cheap and shares the cache, so one Mentat can both discover and publish.
+/// Cloning is cheap and shares the fetch cache and probe table so one handle
+/// can both discover peers and publish records.
 #[derive(Clone)]
 pub struct Mentat {
     inner: Arc<Inner>,
@@ -65,7 +56,6 @@ struct Inner {
     status_url: String,
     record_url: String,
     port: u16,
-    /// Address tags to try first (see `MentatPeer::candidates`).
     prefer: Vec<String>,
     client: reqwest::Client,
     state: Mutex<State>,
@@ -74,21 +64,14 @@ struct Inner {
 
 #[derive(Default)]
 struct State {
-    /// When `peers` and `err` were fetched.
     at: Option<Instant>,
-    /// The last answer,
     peers: Vec<Peer>,
-    /// or why it failed.
     err: Option<Error>,
-    /// Closes (its sender drops) when the fetch under way ends; None if none.
     pending: Option<watch::Receiver<()>>,
-    /// By mentat node ID; see `Inner::choose`.
     probes: HashMap<String, Probed>,
 }
 
-/// The address chosen for a box, and from which candidates.
 struct Probed {
-    /// The candidates, joined, and the port.
     hosts: String,
     host: String,
     at: Instant,
@@ -99,41 +82,39 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl Mentat {
-    /// A discoverer that asks the mentatd at `base_url` (such as [`DEFAULT_MENTAT_URL`]) for its
-    /// peers, and reaches model-loader on each at `port`. A box's addresses that mentatd tags
-    /// with one of `prefer_tags` (such as "connectx") and that this box's mentatd has probed
-    /// direct are tried before its others.
+    /// Creates a Mentat discoverer and publisher talking to `base_url`
+    /// (such as [`DEFAULT_MENTAT_URL`]) with fallback peer port `port` and
+    /// preferred address tags `prefer_tags`.
     pub fn new(base_url: &str, port: i64, prefer_tags: Vec<String>) -> Result<Mentat, Error> {
         let u = Url::parse(base_url).map_err(|e| Error::new(format!("mentat discovery: {e}")))?;
-        if (u.scheme != "http" && u.scheme != "https")
-            || u.hostname().is_empty()
-            || !u.opaque.is_empty()
-            || u.has_user
-            || !u.raw_query.is_empty()
-            || u.force_query
-            || !u.fragment.is_empty()
+        let host = u.host_str().unwrap_or("");
+        if (u.scheme() != "http" && u.scheme() != "https")
+            || host.is_empty()
+            || u.cannot_be_a_base()
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || u.query().is_some()
+            || u.fragment().is_some()
+            || has_empty_authority(base_url)
+            || has_empty_userinfo(base_url)
         {
             return Err(Error::new(format!(
                 "mentat discovery: {} is not an http(s)://host[:port] URL",
                 quote(base_url)
             )));
         }
-        let p = u.port();
-        if !p.is_empty() {
-            let n = std::str::from_utf8(p)
-                .ok()
-                .and_then(|p| p.parse::<i64>().ok());
-            if !n.is_some_and(|n| n > 0 && n <= 65535) {
-                return Err(Error::new(format!(
-                    "mentat discovery: {} has no valid port",
-                    quote(base_url)
-                )));
-            }
+        if u.port() == Some(0) {
+            return Err(Error::new(format!(
+                "mentat discovery: {} has no valid port",
+                quote(base_url)
+            )));
         }
-        let base = u.path.strip_suffix(b"/").unwrap_or(&u.path);
-        let status_url = u.string_with_path(&[base, b"/status"].concat());
-        let record_url =
-            u.string_with_path(&[base, b"/records/", MENTAT_RECORD_NAME.as_bytes()].concat());
+        let base_path = u.path().trim_end_matches('/');
+        let mut status = u.clone();
+        status.set_path(&format!("{base_path}/status"));
+        let mut record = u.clone();
+        record.set_path(&format!("{base_path}/records/{MENTAT_RECORD_NAME}"));
+
         let port = match u16::try_from(port) {
             Ok(p) if p > 0 => p,
             _ => {
@@ -143,7 +124,7 @@ impl Mentat {
             }
         };
         let mut client = reqwest::Client::builder();
-        if no_proxy(u.hostname()) {
+        if no_proxy(host) {
             client = client.no_proxy();
         }
         let client = client
@@ -151,8 +132,8 @@ impl Mentat {
             .map_err(|e| Error::new(format!("mentat discovery: {e}")))?;
         Ok(Mentat {
             inner: Arc::new(Inner {
-                status_url,
-                record_url,
+                status_url: status.to_string(),
+                record_url: record.to_string(),
                 port,
                 prefer: prefer_tags,
                 client,
@@ -162,11 +143,8 @@ impl Mentat {
         })
     }
 
-    /// Every box mentatd holds alive, in node ID order. A box mentatd holds dead is left out: it
-    /// would only time out. This box is not in mentatd's peer table.
-    ///
-    /// A call that finds a fetch under way waits for it rather than start another; `cancel`
-    /// ends only its own wait, not the fetch, which other callers may be waiting on too.
+    /// Returns alive peers in node ID order, sharing one in-flight fetch across
+    /// overlapping callers and caching the result for [`MENTAT_TTL`].
     async fn shared_peers(&self, cancel: &CancellationToken) -> Result<Vec<Peer>, Error> {
         loop {
             let mut wait = {
@@ -196,7 +174,6 @@ impl Mentat {
                 }
             };
             tokio::select! {
-                // Never sent on: it returns when the fetch ends and drops the sender.
                 _ = wait.changed() => {}
                 () = cancel.cancelled() => {
                     return Err(Error::canceled("mentat discovery: context canceled".to_owned()));
@@ -205,12 +182,8 @@ impl Mentat {
         }
     }
 
-    /// Stores `rec` as this box's record in mentatd, or deletes it when `rec` is None.
-    ///
-    /// Holdings are sorted, so an unchanged record is the same JSON, which mentatd takes at no
-    /// cost however often it is sent. A record mentatd has no room for (413) is sent again with
-    /// half its holdings, marked `truncated`, until it fits or has none, so this need not know
-    /// mentatd's limit.
+    /// Publishes `rec` to `mentatd` (sorting holdings and halving on HTTP 413),
+    /// or deletes the record when `rec` is `None`.
     pub async fn publish(
         &self,
         cancel: &CancellationToken,
@@ -235,6 +208,21 @@ impl Mentat {
     }
 }
 
+/// Detects an empty authority in `http:///path` (which WHATWG URL parsing normalizes as host `path`).
+fn has_empty_authority(raw: &str) -> bool {
+    raw.split_once("://")
+        .is_some_and(|(_, rest)| rest.starts_with('/'))
+}
+
+/// Detects an empty userinfo `@` before the host in an `http(s)://@host` URL.
+fn has_empty_userinfo(raw: &str) -> bool {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
 impl Discoverer for Mentat {
     fn peers<'a>(
         &'a self,
@@ -244,11 +232,10 @@ impl Discoverer for Mentat {
     }
 }
 
-/// Stores a fetch's answer and ends `State::pending` when the fetch task ends, even by a panic.
+/// Stores a fetch result and clears `State::pending` on drop, even on panic.
 struct FetchDone {
     inner: Arc<Inner>,
     result: Option<Result<Vec<Peer>, Error>>,
-    /// Dropped after `drop` has stored the answer, which wakes the waiters.
     _tx: watch::Sender<()>,
 }
 
@@ -266,15 +253,34 @@ impl Drop for FetchDone {
     }
 }
 
-/// Go's proxy rule: never for "localhost" or a loopback IP.
-fn no_proxy(host: &[u8]) -> bool {
-    let Ok(host) = std::str::from_utf8(host) else {
-        return false;
-    };
-    host == "localhost" || GoAddr::parse(host).is_some_and(|a| a.unmap().is_loopback())
+/// Converts an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to its IPv4 form.
+fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+                let v4 =
+                    Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+                IpAddr::V4(v4)
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+        v4 => v4,
+    }
 }
 
-/// Go `net.DialTimeout("tcp", addr, timeout)`, closing the connection at once.
+/// Bypass HTTP proxies for `localhost` (case-insensitive) and loopback IPs.
+fn no_proxy(host: &str) -> bool {
+    let h = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<IpAddr>()
+            .is_ok_and(|ip| unmap_ip(ip).is_loopback())
+}
+
 fn tcp_dial(addr: String, timeout: Duration) -> BoxFuture<'static, io::Result<()>> {
     Box::pin(async move {
         match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
@@ -284,7 +290,6 @@ fn tcp_dial(addr: String, timeout: Duration) -> BoxFuture<'static, io::Result<()
     })
 }
 
-/// Go's `url.Error` op for a method: "Get", "Put", "Delete".
 fn url_error_op(method: &Method) -> String {
     let m = method.as_str();
     let mut out = m.get(..1).unwrap_or("").to_owned();
@@ -292,7 +297,6 @@ fn url_error_op(method: &Method) -> String {
     out
 }
 
-/// The causes of a client error, innermost last.
 fn cause(e: &reqwest::Error) -> String {
     let mut parts = Vec::new();
     let mut src = std::error::Error::source(e);
@@ -307,7 +311,6 @@ fn cause(e: &reqwest::Error) -> String {
     }
 }
 
-/// Go `Response.Status`: the code and the reason phrase the server sent.
 fn status_text(resp: &Response) -> String {
     let code = resp.status();
     let reason = match resp.extensions().get::<hyper::ext::ReasonPhrase>() {
@@ -321,8 +324,7 @@ fn status_text(resp: &Response) -> String {
     }
 }
 
-/// Reads up to `cap` bytes of the body by `deadline`, or until `cancel` fires. On an error it
-/// returns what it read, and the error's text.
+/// Reads up to `cap` bytes of `resp` before `deadline` or `cancel`.
 async fn read_capped(
     resp: &mut Response,
     cap: usize,
@@ -355,7 +357,7 @@ async fn read_capped(
 }
 
 impl Inner {
-    /// Reads mentatd's /status once, bounded by MENTAT_TIMEOUT.
+    /// Reads `mentatd`'s `/status` and probes peer candidates within `MENTAT_TIMEOUT`.
     async fn fetch(&self) -> Result<Vec<Peer>, Error> {
         let url = &self.status_url;
         let deadline = tokio::time::Instant::now() + MENTAT_TIMEOUT;
@@ -390,7 +392,6 @@ impl Inner {
                 "mentat discovery: {url}: answer over {MENTAT_STATUS_LIMIT} bytes"
             )));
         }
-        // A JSON null is a status with neither field, as in Go.
         let st: Option<MentatStatus> = serde_json::from_slice(&body)
             .map_err(|e| Error::new(format!("mentat discovery: parse {url}: {e}")))?;
         let st = st.unwrap_or_default();
@@ -402,25 +403,56 @@ impl Inner {
 
         struct Row {
             id: String,
-            p: MentatPeer,
+            pref: Vec<String>,
+            known_tags: bool,
             hosts: Vec<String>,
             port: u16,
         }
         let mut rows = Vec::new();
-        // BTreeMap: node ID order, as Go's sort.Strings.
         for (id, p) in table {
             let p = p.unwrap_or_default();
-            let hosts = p.candidates(&self.prefer);
-            if p.alive && id != st.node_id && !hosts.is_empty() {
+            if !p.alive || id == st.node_id {
+                continue;
+            }
+            let (pref, known_tags) = p.preferred(&self.prefer);
+            let hosts = p.candidates_with_preferred(&pref);
+            if !hosts.is_empty() {
                 let port = p.port_or(self.port);
-                rows.push(Row { id, p, hosts, port });
+                rows.push(Row {
+                    id,
+                    pref,
+                    known_tags,
+                    hosts,
+                    port,
+                });
             }
         }
+
+        // Prune dead or expired probe cache entries before/after probing.
+        {
+            let alive_ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+            lock(&self.state)
+                .probes
+                .retain(|id, p| alive_ids.contains(id.as_str()) && p.at.elapsed() < PROBE_TTL);
+        }
+
         let chosen = futures_util::future::join_all(rows.iter().map(|r| async move {
-            let host = self.choose(&r.id, &r.hosts, r.port).await;
+            let host = match tokio::time::timeout_at(deadline, self.choose(&r.id, &r.hosts, r.port))
+                .await
+            {
+                Ok(h) => h,
+                Err(_) => r.hosts[0].clone(),
+            };
+            let link = if r.pref.iter().any(|p| p == &host) {
+                Link::Preferred
+            } else if r.known_tags {
+                Link::Other
+            } else {
+                Link::Unknown
+            };
             Peer {
                 addr: join_host_port(&host, r.port),
-                link: r.p.link(&self.prefer, &host),
+                link,
             }
         }))
         .await;
@@ -431,15 +463,14 @@ impl Inner {
             .collect())
     }
 
-    /// The host to reach box `id` at. With one candidate that is it. With more, each is tried
-    /// in order, a TCP connection to model-loader's port there, and the first that connects is
-    /// taken; if none does (model-loader is not up there yet, say) the first is. The answer is
-    /// kept for PROBE_TTL, or until mentatd lists other candidates or another port.
+    /// Picks the first reachable candidate host for peer `id` (probing at most
+    /// [`MAX_PROBE_CANDIDATES`] addresses) and caches the choice for [`PROBE_TTL`].
     async fn choose(&self, id: &str, hosts: &[String], port: u16) -> String {
         if hosts.len() == 1 {
             return hosts[0].clone();
         }
-        let key = format!("{}/{port}", hosts.join(","));
+        let probe_hosts = &hosts[..hosts.len().min(MAX_PROBE_CANDIDATES)];
+        let key = format!("{}/{port}", probe_hosts.join(","));
         {
             let st = lock(&self.state);
             if let Some(c) = st.probes.get(id)
@@ -449,8 +480,8 @@ impl Inner {
                 return c.host.clone();
             }
         }
-        let mut host = hosts[0].clone();
-        for h in hosts {
+        let mut host = probe_hosts[0].clone();
+        for h in probe_hosts {
             if (self.dial)(join_host_port(h, port), PROBE_TIMEOUT)
                 .await
                 .is_ok()
@@ -470,8 +501,6 @@ impl Inner {
         host
     }
 
-    /// Makes one request to the record's URL, and returns its status code (0 for none) and,
-    /// for any but 204, an error.
     async fn send(
         &self,
         cancel: &CancellationToken,
@@ -514,7 +543,16 @@ impl Inner {
         let code = resp.status().as_u16();
         if code != 204 {
             let status = status_text(&resp);
-            let (why, _) = read_capped(&mut resp, 512, deadline, Some(cancel)).await;
+            let (why, err) = read_capped(&mut resp, 512, deadline, Some(cancel)).await;
+            if cancel.is_cancelled() || err.as_deref() == Some("context canceled") {
+                return (
+                    0,
+                    Err(Error::canceled(format!(
+                        "mentat record: {op} {}: context canceled",
+                        quote(url)
+                    ))),
+                );
+            }
             let why = String::from_utf8_lossy(&why);
             let e = format!("mentat record: {method} {url}: {status}: {}", why.trim());
             return (code, Err(Error::new(e)));
@@ -523,7 +561,6 @@ impl Inner {
     }
 }
 
-/// Go's decoding of JSON null into a field: it leaves the zero value.
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -532,7 +569,6 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-/// A JSON list of strings whose nulls Go decodes as "".
 fn null_strings<'de, D>(d: D) -> Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -544,54 +580,38 @@ where
         .collect())
 }
 
-/// The part of mentatd's /status this reads.
 #[derive(Deserialize, Default)]
 struct MentatStatus {
     #[serde(default, deserialize_with = "null_default")]
     node_id: String,
-    /// None when missing or null.
     #[serde(default)]
     peers: Option<BTreeMap<String, Option<MentatPeer>>>,
 }
 
-/// One row of mentatd's peer table (status.rs, peer_row).
 #[derive(Deserialize, Default, Debug, Clone)]
 struct MentatPeer {
-    /// What the box calls itself; on a box with several networks it may be one this box cannot
-    /// route to.
     #[serde(default, deserialize_with = "null_default")]
     node_ip: String,
-    /// The address mentatd's working link to the box uses, so this box can reach it.
     #[serde(default, deserialize_with = "null_default")]
     link_ip: String,
-    /// Every address the box listens on.
     #[serde(default, deserialize_with = "null_strings")]
     addrs: Vec<String>,
     #[serde(default, deserialize_with = "null_default")]
     alive: bool,
-    /// What the box's processes publish through its mentatd, by name. Each is parsed on its
-    /// own, so one that is malformed costs only that box its port.
     #[serde(default, deserialize_with = "null_default")]
     records: HashMap<String, Value>,
-    /// The tags the box gives each of its addresses, such as "connectx" and "rdma" or "lan".
-    /// Older mentatd sends none. Parsed on its own (see `preferred`).
     #[serde(default)]
     addr_tags: Option<Value>,
-    /// This box's mentatd's probes to the box: by this box's address, then the box's address,
-    /// each with ok and direct. Older mentatd sends none. Like `addr_tags` it is parsed on its
-    /// own, so one that is malformed costs only that box its preferred addresses.
     #[serde(default)]
     probes: Option<Value>,
 }
 
-/// The part of a model-loader record a peer reads.
 #[derive(Deserialize)]
 struct RecordPort {
     #[serde(default, deserialize_with = "null_default")]
     port: i64,
 }
 
-/// One probe result.
 #[derive(Deserialize)]
 struct ProbeResult {
     #[serde(default, deserialize_with = "null_default")]
@@ -601,7 +621,6 @@ struct ProbeResult {
 }
 
 impl MentatPeer {
-    /// The port the box's model-loader record gives, or `def` when it has no valid one.
     fn port_or(&self, def: u16) -> u16 {
         self.records
             .get(MENTAT_RECORD_NAME)
@@ -611,12 +630,13 @@ impl MentatPeer {
             .unwrap_or(def)
     }
 
-    /// The hosts the box may be reached at, best first. First come the addresses `preferred`
-    /// returns, then link_ip, node_ip and addrs. A working connection from this box uses
-    /// link_ip: an IP, or the host name of a seed mentatd dialled. Each host is normalized
-    /// (see `norm_host`), listed once, and left out when it is not a usable host.
+    #[cfg(test)]
     fn candidates(&self, prefer: &[String]) -> Vec<String> {
         let (pref, _) = self.preferred(prefer);
+        self.candidates_with_preferred(&pref)
+    }
+
+    fn candidates_with_preferred(&self, pref: &[String]) -> Vec<String> {
         let hosts = pref
             .iter()
             .chain([&self.link_ip, &self.node_ip])
@@ -633,14 +653,6 @@ impl MentatPeer {
         out
     }
 
-    /// The box's addresses, in addrs order, that carry one of the tags in `prefer` and that a
-    /// probe from this box reached directly. Mentat sets direct only when the ARP neighbour on
-    /// the probing interface is that address's own MAC. An ok probe another box forwarded
-    /// (direct false), or one with no direct bit, such as a probe from the LAN address, does
-    /// not count. A tag alone is not enough: a box's ConnectX address may be on a cable to
-    /// another box only. The list is empty when `prefer` is empty or the row lacks tags or
-    /// probes, as from an older mentatd; the bool says whether it had prefer, tags and probes
-    /// to judge by, so an address not returned is known not to be preferred.
     fn preferred(&self, prefer: &[String]) -> (Vec<String>, bool) {
         type Tags = HashMap<String, Option<Vec<Option<String>>>>;
         type Probes = HashMap<String, Option<HashMap<String, Option<ProbeResult>>>>;
@@ -655,13 +667,11 @@ impl MentatPeer {
         };
         let mut tagged = HashSet::new();
         for (addr, ts) in tags {
-            let has_tag = ts
-                .unwrap_or_default()
-                .iter()
-                .any(|t| prefer.contains(&t.clone().unwrap_or_default()));
-            if let Some(h) = norm_host(&addr)
-                && has_tag
-            {
+            let has_tag = ts.as_deref().is_some_and(|list| {
+                list.iter()
+                    .any(|t| t.as_deref().is_some_and(|t| prefer.iter().any(|p| p == t)))
+            });
+            if has_tag && let Some(h) = norm_host(&addr) {
                 tagged.insert(h);
             }
         }
@@ -669,9 +679,7 @@ impl MentatPeer {
         for row in probes.into_values().flatten() {
             for (addr, r) in row {
                 let direct = r.is_some_and(|r| r.ok && r.direct == Some(true));
-                if let Some(h) = norm_host(&addr)
-                    && direct
-                {
+                if direct && let Some(h) = norm_host(&addr) {
                     reached.insert(h);
                 }
             }
@@ -684,34 +692,23 @@ impl MentatPeer {
             .collect();
         (out, true)
     }
-
-    /// The Link class of `host`, one of the candidates.
-    fn link(&self, prefer: &[String], host: &str) -> Link {
-        let (pref, known) = self.preferred(prefer);
-        if pref.iter().any(|p| p == host) {
-            Link::Preferred
-        } else if known {
-            Link::Other
-        } else {
-            Link::Unknown
-        }
-    }
 }
 
-/// Strips the brackets from an IPv6 address and unmaps an IPv4-mapped address. None when `h`
-/// is not a usable host: an IP other than the unspecified address, or a DNS host name.
+/// Normalizes an IP address (stripping IPv6 brackets and unmapping IPv4-mapped
+/// IPv6, rejecting unspecified addresses) or validates a DNS hostname.
 fn norm_host(h: &str) -> Option<String> {
     let h = h.trim();
-    let h = h.strip_prefix('[').unwrap_or(h);
-    let h = h.strip_suffix(']').unwrap_or(h);
-    if let Some(a) = GoAddr::parse(h) {
-        let a = a.unmap();
-        return (!a.is_unspecified()).then(|| a.to_string());
+    let h = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(h);
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        let ip = unmap_ip(ip);
+        return (!ip.is_unspecified()).then(|| ip.to_string());
     }
     valid_hostname(h).then(|| h.to_owned())
 }
 
-/// Whether `h` can be a DNS host name.
 fn valid_hostname(h: &str) -> bool {
     if h.is_empty() || h.len() > 253 {
         return false;
@@ -725,21 +722,20 @@ fn valid_hostname(h: &str) -> bool {
     })
 }
 
-/// What model-loader publishes about its box through mentatd, for every other box's
-/// model-loader, and gr8, to read from their own mentatd.
+/// Record published through `mentatd` describing this node's port, roles, and
+/// served holdings.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MentatRecord {
-    /// The port model-loader serves its HTTP API on.
+    /// Port on which model-loader serves its LAN HTTP API.
     #[serde(default, deserialize_with = "null_default")]
     pub port: i64,
-    /// The box's roles; None is JSON null, as a Go nil slice.
+    /// Node roles (`None` serializes as JSON `null`).
     #[serde(default)]
     pub roles: Option<Vec<String>>,
-    /// The revisions the box holds, whole ("ready") or the part it selects ("partial").
-    /// /segments says which segments. Always a JSON list when published.
+    /// Revisions held whole (`"ready"`) or partially (`"partial"`).
     #[serde(default, deserialize_with = "null_default")]
     pub holdings: Vec<MentatHolding>,
-    /// mentatd had no room for every holding, and some are left out.
+    /// Set when holdings were truncated to fit `mentatd`'s record size limit.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -752,16 +748,16 @@ fn is_false(b: &bool) -> bool {
     !b
 }
 
-/// One revision a box holds.
+/// One held model revision advertised in a [`MentatRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MentatHolding {
-    /// The model name.
+    /// Model name.
     #[serde(default, deserialize_with = "null_default")]
     pub model: String,
-    /// The revision.
+    /// Revision name.
     #[serde(default, deserialize_with = "null_default")]
     pub revision: String,
-    /// "ready" or "partial".
+    /// `"ready"` or `"partial"`.
     #[serde(default, deserialize_with = "null_default")]
     pub state: String,
 }

@@ -1,6 +1,5 @@
-//! Disk use of the store: listing and removing revisions, allocated
-//! blocks, punching out evicted segments, and disk budgets. Port of
-//! `disk.go`.
+//! Store disk accounting: listing and removing revisions, allocated block
+//! tracking, hole punching for evicted segments, and disk budgets.
 
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -17,17 +16,17 @@ use super::manifest::{FileManifest, unmarshal_json_file};
 use super::osx::{self, Flags};
 use super::punch::punch_hole;
 
-/// Names one model revision in the store.
+/// Identifies one model revision in the store.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RevisionRef {
-    /// The model.
+    /// Model name.
     pub model: String,
-    /// The revision.
+    /// Revision name.
     pub revision: String,
 }
 
 impl RevisionRef {
-    /// A reference to model@revision.
+    /// Constructs a reference to `model@revision`.
     pub fn new(model: impl Into<String>, revision: impl Into<String>) -> RevisionRef {
         RevisionRef {
             model: model.into(),
@@ -36,22 +35,16 @@ impl RevisionRef {
     }
 }
 
-/// Walks the tree at `root` as Go's `filepath.WalkDir`: lexical order,
-/// symlinks not followed. `visit` sees every entry; `on_err` sees each
-/// error, and skips what it could not read by returning Ok.
+/// Walks the directory tree at `root` in lexical order without following symlinks.
 fn walk_dir(
     root: &str,
     visit: &mut dyn FnMut(&str, &str, FileType) -> io::Result<()>,
     on_err: &mut dyn FnMut(io::Error) -> io::Result<()>,
 ) -> io::Result<()> {
     match std::fs::symlink_metadata(root) {
-        Ok(md) => walk_entry(root, &osx_base(root), md.file_type(), visit, on_err),
+        Ok(md) => walk_entry(root, osx::base_of(root), md.file_type(), visit, on_err),
         Err(e) => on_err(osx::path_err("lstat", root, e)),
     }
-}
-
-fn osx_base(p: &str) -> String {
-    p.rsplit('/').next().unwrap_or(p).to_string()
 }
 
 fn walk_entry(
@@ -83,7 +76,7 @@ fn walk_entry(
     Ok(())
 }
 
-/// The fields of a manifest or state file that name its revision.
+/// Minimal header fields of a manifest or state file identifying its revision.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Id {
@@ -100,24 +93,30 @@ fn allocated_path(path: &str) -> i64 {
     }
 }
 
-/// `statfs(2)` of `path`: block size and total blocks.
+/// Queries filesystem block size and total blocks for `path` via `statfs(2)`,
+/// retrying on `EINTR`.
 fn statfs(path: &str) -> io::Result<(i64, u64)> {
     let c = CString::new(path).map_err(|_| osx::errno(libc::EINVAL))?;
-    // SAFETY: statfs writes a struct statfs we own, for a NUL-terminated
-    // path that lives across the call.
+    // SAFETY: zero-initialized `libc::statfs` populated by `libc::statfs`.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: as above.
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
-        return Err(osx::last_errno());
+    loop {
+        // SAFETY: `c` is NUL-terminated and `st` is valid writable storage.
+        let rc = unsafe { libc::statfs(c.as_ptr(), &mut st) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(osx::errno(err.raw_os_error().unwrap_or(libc::EIO)));
     }
-    #[allow(clippy::unnecessary_cast)] // the field types differ by platform
+    #[allow(clippy::unnecessary_cast)] // field types differ across platforms
     Ok((st.f_bsize as i64, st.f_blocks as u64))
 }
 
 impl Store {
-    /// Every model revision the store has a manifest or state for. Each is
-    /// named as its manifest or state file names it, not by its path: a
-    /// revision may itself contain a slash.
+    /// Lists every model revision with a valid manifest or state file on disk.
     pub fn revisions(&self) -> io::Result<Vec<RevisionRef>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -128,9 +127,9 @@ impl Store {
                     return Ok(());
                 }
                 let Ok(id) = unmarshal_json_file::<Id>(path) else {
-                    return Ok(()); // not ours, or half written: leave it be.
+                    return Ok(());
                 };
-                if id.model.is_empty() || id.revision.is_empty() {
+                if !Store::valid_model(&id.model) || !Store::valid_revision(&id.revision) {
                     return Ok(());
                 }
                 let r = RevisionRef::new(id.model, id.revision);
@@ -144,9 +143,7 @@ impl Store {
         Ok(out)
     }
 
-    /// The disk space the store's model files take: the blocks the
-    /// filesystem has allocated to them, so sparse files count only what is
-    /// written, and bytes written but never verified count too.
+    /// Total allocated disk bytes across materialized files under `<root>/models`.
     pub fn allocated(&self) -> io::Result<i64> {
         let mut total = 0i64;
         let mut visit = |path: &str, _: &str, ft: FileType| -> io::Result<()> {
@@ -167,41 +164,46 @@ impl Store {
         Ok(total)
     }
 
-    /// The disk space one file of a revision takes.
+    /// Allocated disk bytes for a single file within a revision (0 if missing or invalid).
     pub fn file_allocated(&self, model: &str, revision: &str, rel_path: &str) -> i64 {
-        allocated_path(&self.file_path_str(model, revision, rel_path))
+        match self.checked_file_path(model, revision, rel_path) {
+            Ok(p) => allocated_path(&p),
+            Err(_) => 0,
+        }
     }
 
-    /// Deletes a revision: the files `paths` names, its state and its
-    /// manifest, and then the directories that leaves empty. It deletes
-    /// only those files, never a whole directory: the files of a revision
-    /// with a slash in its name ("refs/pr/1") are under the directory of
-    /// another ("refs").
+    /// Deletes a revision's files (`paths`), side hashes, state, and manifest,
+    /// then prunes any empty directories left behind. Validates all paths and
+    /// containment under the store root before deleting anything.
     pub fn remove_revision<S: AsRef<str>>(
         &self,
         model: &str,
         revision: &str,
         paths: &[S],
     ) -> io::Result<()> {
+        let state_path = self.checked_state_path(model, revision)?;
+        let manifest_path = self.checked_manifest_path(model, revision)?;
+        let mut file_paths = Vec::with_capacity(paths.len());
+        let mut hash_paths = Vec::with_capacity(paths.len());
+        for p in paths {
+            file_paths.push(self.checked_file_path(model, revision, p.as_ref())?);
+            hash_paths.push(self.checked_hashes_path(model, revision, p.as_ref())?);
+        }
+
         let mut errs = Vec::new();
-        for p in paths {
-            let fp = self.file_path_str(model, revision, p.as_ref());
-            if let Err(e) = osx::remove_if_exists(&fp) {
+        for fp in &file_paths {
+            if let Err(e) = osx::remove_if_exists(fp) {
                 errs.push(e);
             }
-            self.prune_dirs(&osx::dir_of(&fp));
+            self.prune_dirs(&osx::dir_of(fp));
         }
-        for p in paths {
-            let hp = self.hashes_path(model, revision, p.as_ref());
-            if let Err(e) = osx::remove_if_exists(&hp) {
+        for hp in &hash_paths {
+            if let Err(e) = osx::remove_if_exists(hp) {
                 errs.push(e);
             }
-            self.prune_dirs(&osx::dir_of(&hp));
+            self.prune_dirs(&osx::dir_of(hp));
         }
-        for p in [
-            self.state_path(model, revision),
-            self.manifest_path(model, revision),
-        ] {
+        for p in [state_path, manifest_path] {
             if let Err(e) = osx::remove_if_exists(&p) {
                 errs.push(e);
             }
@@ -210,26 +212,28 @@ impl Store {
         osx::join_errors(errs)
     }
 
-    /// Removes `dir` and its parents while they are empty, up to the
-    /// store's top directories.
+    /// Removes `dir` and empty ancestor directories up to the store's top directories.
     fn prune_dirs(&self, dir: &str) {
         let root = self.root();
         let mut stop: Vec<String> = vec![root.to_string()];
         for sub in ["manifests", "models", "state", "hashes"] {
             stop.push(osx::join(&[root, sub]));
         }
-        let prefix = format!("{root}/");
+        let prefix = if root == "/" {
+            "/".to_string()
+        } else {
+            format!("{root}/")
+        };
         let mut dir = dir.to_string();
         while !stop.contains(&dir) && dir.starts_with(&prefix) {
             if std::fs::remove_dir(&dir).is_err() {
-                return; // not empty, or gone
+                return;
             }
             dir = osx::dir_of(&dir);
         }
     }
 
-    /// The filesystem block size of the store, the unit the store's use is
-    /// counted in; 4096 if it cannot tell.
+    /// Filesystem block size of the store, falling back to 4096 bytes.
     pub fn block_size(&self) -> i64 {
         match statfs(self.root()) {
             Ok((bsize, _)) if bsize > 0 => bsize,
@@ -237,11 +241,8 @@ impl Store {
         }
     }
 
-    /// Gives the disk space of segment `i` of fm back to the filesystem: it
-    /// punches a hole over the segment, so the file keeps its size and its
-    /// other segments, or removes the file if none is left held
-    /// (`last_held`). The caller drops the segment from the state, and
-    /// saves it, first, and makes sure nothing is writing the file.
+    /// Reclaims disk space for segment `i` of `fm` by punching a hole, or
+    /// removes the file when `last_held` is true.
     pub fn free_segment(
         &self,
         model: &str,
@@ -253,8 +254,8 @@ impl Store {
         self.free_segments(model, revision, fm, &[[i, i + 1]], last_held)
     }
 
-    /// [`Store::free_segment`] for every segment in `runs`, half-open
-    /// ranges of segment indices, punching one hole per range.
+    /// Reclaims disk space for each half-open segment range in `runs`, or
+    /// removes the file when `last_held` is true.
     pub fn free_segments(
         &self,
         model: &str,
@@ -263,7 +264,7 @@ impl Store {
         runs: &[[usize; 2]],
         last_held: bool,
     ) -> io::Result<()> {
-        let path = self.file_path_str(model, revision, &fm.path);
+        let path = self.checked_file_path(model, revision, &fm.path)?;
         if last_held {
             return osx::remove_if_exists(&path);
         }
@@ -287,8 +288,7 @@ impl Store {
     }
 }
 
-/// Opens `path` for writing without following a symlink, and only if it is
-/// a regular file.
+/// Opens `path` read-write without following symlinks and verifies it is a regular file.
 fn open_regular_rw(path: &str) -> io::Result<std::fs::File> {
     let fl = Flags {
         read: true,
@@ -303,10 +303,9 @@ fn open_regular_rw(path: &str) -> io::Result<std::fs::File> {
     }
 }
 
-/// Reads a disk budget: a byte count with an optional K, M, G or T suffix
-/// (powers of 1024, with or without a trailing B or iB), or a percentage
-/// of the size of the filesystem `dir` is on, such as "80%". An empty
-/// string or "0" is no budget, and returns 0.
+/// Parses a disk budget: a byte size with an optional K/M/G/T suffix (powers
+/// of 1024, with optional B/iB) or a percentage of the filesystem containing
+/// `dir`. Empty or `"0"` means no budget (0).
 pub fn parse_budget(s: &str, dir: &Path) -> Result<i64, String> {
     let s = s.trim();
     if s.is_empty() || s == "0" {
@@ -334,8 +333,6 @@ pub fn parse_budget(s: &str, dir: &Path) -> Result<i64, String> {
     })
 }
 
-/// Go's `strconv.ParseFloat(s, 64)` for the forms a budget takes; `None`
-/// for what it rejects (and for NaN, which no budget means).
 fn parse_float(s: &str) -> Option<f64> {
     if s.is_empty() || s.contains('_') {
         return None;
@@ -343,9 +340,8 @@ fn parse_float(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| !v.is_nan())
 }
 
-/// Parses a byte count: a number with an optional K, M, G or T suffix
-/// (powers of 1024, with or without a trailing B or iB), such as 500G or
-/// 1.5M. An empty string is 0.
+/// Parses a byte count with an optional K/M/G/T suffix (powers of 1024,
+/// with optional B/iB). An empty string parses as 0.
 pub fn parse_bytes(s: &str) -> Result<i64, String> {
     let s = s.trim();
     if s.is_empty() {

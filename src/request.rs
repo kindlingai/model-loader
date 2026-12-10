@@ -1,12 +1,7 @@
-//! Port of the Go package `internal/request`.
+//! Named requests local consumers make to pin pieces of a model on disk.
 //!
-//! Named requests local consumers make: "hold these pieces of this model for
-//! me". gr8 works out which pieces a rank needs and puts that as a request;
-//! model-loader fetches what is missing and keeps every piece a request
-//! names until the request is released.
-//!
-//! Requests are saved one file each under the store, so they outlive a
-//! restart of model-loader.
+//! Each request is saved in its own JSON file under `<store>/requests`, so
+//! pinned pieces survive a daemon restart until released.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -398,9 +393,13 @@ impl Registry {
         }
         let data = serde_json::to_vec_pretty(&req).map_err(|e| Error::Other(e.to_string()))?;
         let path = self.dir.join(format!("{}.json", req.name));
-        write_atomic(&path, &data)
+        write_atomic_rename(&path, &data)
             .map_err(|e| Error::Other(format!("save request {}: {e}", req.name)))?;
+        // Once the rename succeeds, the request is on disk; update in-memory
+        // state before syncing the directory so a dir-sync error cannot leave
+        // memory stale relative to disk.
         reqs.insert(req.name.clone(), req.clone());
+        sync_dir(&self.dir).map_err(|e| Error::Other(format!("save request {}: {e}", req.name)))?;
         Ok(req)
     }
 
@@ -425,8 +424,10 @@ impl Registry {
                 path_error("remove", &path, &e)
             )));
         }
-        sync_dir(&self.dir).map_err(|e| Error::Other(format!("release request {name}: {e}")))?;
+        // The file is gone from disk; update memory before syncing the dir so
+        // a sync failure cannot leave a ghost request in memory.
         reqs.remove(name);
+        sync_dir(&self.dir).map_err(|e| Error::Other(format!("release request {name}: {e}")))?;
         Ok(true)
     }
 
@@ -442,13 +443,12 @@ impl Registry {
     }
 }
 
-/// Writes `data` to `path` through a temporary file and a rename, so a crash
-/// leaves the old request or the new one, never half of one. The file is
-/// 0600, as Go's `os.CreateTemp` makes it.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+/// Writes `data` to `path` via a unique mode-0600 temporary file, syncs it,
+/// and atomically renames it into place. The caller calls [`sync_dir`] after.
+fn write_atomic_rename(path: &Path, data: &[u8]) -> Result<(), String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let (tmp_path, mut tmp) = create_temp(dir)?;
-    let _cleanup = RemoveOnDrop(&tmp_path);
+    let mut cleanup = RemoveOnDrop::new(&tmp_path);
     tmp.write_all(data)
         .map_err(|e| path_error("write", &tmp_path, &e))?;
     tmp.sync_all()
@@ -462,15 +462,31 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
             crate::catalog::gofmt::os_error(&e)
         )
     })?;
-    sync_dir(dir)
+    cleanup.disarm();
+    Ok(())
 }
 
-/// Removes a temporary file when dropped (Go's `defer os.Remove`).
-struct RemoveOnDrop<'a>(&'a Path);
+/// Removes a temporary file when dropped unless disarmed after a successful rename.
+struct RemoveOnDrop<'a> {
+    path: &'a Path,
+    active: bool,
+}
+
+impl<'a> RemoveOnDrop<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
 
 impl Drop for RemoveOnDrop<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0);
+        if self.active {
+            let _ = fs::remove_file(self.path);
+        }
     }
 }
 

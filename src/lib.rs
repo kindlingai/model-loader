@@ -1,10 +1,9 @@
-//! model-loader: download model files once and copy them to every node on the LAN.
-//!
-//! One module per package of the Go implementation it replaces, with the same names.
+//! model-loader: download model files once and fan them out over LAN.
 
 pub mod catalog;
 pub mod daemon;
 pub mod discovery;
+pub mod env;
 pub mod logx;
 pub mod request;
 pub mod server;

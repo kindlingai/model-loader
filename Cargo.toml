@@ -29,11 +29,10 @@ hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
 libc = "0.2"
 percent-encoding = "2"
-# System roots (SSL_CERT_FILE, SSL_CERT_DIR), as Go uses.
+# System roots (SSL_CERT_FILE, SSL_CERT_DIR) for private CAs and mirrors.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
 sha2 = "0.10"
 subtle = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset"] }

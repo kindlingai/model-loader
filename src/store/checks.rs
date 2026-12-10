@@ -1,4 +1,4 @@
-//! Consumer checksums over byte ranges of a file. Port of `checks.go`.
+//! Consumer checksums over byte ranges of a file.
 
 use std::fmt;
 use std::fs::File;
@@ -34,20 +34,27 @@ impl RangeCheck {
 
     /// Whether the check shares a byte with `[start, end)`.
     pub fn overlaps(&self, start: i64, end: i64) -> bool {
-        self.offset < end && self.offset + self.length > start
+        if self.offset < 0 || self.length <= 0 {
+            return false;
+        }
+        let check_end = self.offset.saturating_add(self.length);
+        self.offset < end && check_end > start
     }
 
     /// The indices of the first and last segments of `fm` the check covers.
     pub fn segments(&self, fm: &FileManifest) -> (usize, usize) {
-        (
-            fm.segment_index(self.offset),
-            fm.segment_index(self.offset + self.length - 1),
-        )
+        let last = self.offset.saturating_add(self.length).saturating_sub(1);
+        (fm.segment_index(self.offset), fm.segment_index(last))
     }
 
     /// Whether the check lies within `[start, end)`.
     pub fn inside(&self, start: i64, end: i64) -> bool {
-        self.offset >= start && self.offset + self.length <= end
+        self.offset >= start
+            && self.length > 0
+            && self
+                .offset
+                .checked_add(self.length)
+                .is_some_and(|e| e <= end)
     }
 }
 

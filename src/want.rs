@@ -1,10 +1,8 @@
-//! Port of the Go package `internal/want`.
-//!
-//! Turns what a node is asked to hold (its selection file, and its
-//! consumers' requests) into the segments of each file it must fetch and
-//! keep. A whole model needs every segment of every file; a partial
-//! selection needs whole files and byte ranges rounded out to whole
-//! segments, so the manifest's segment hashes still verify every byte held.
+//! Resolves a node's desired models (from its selection file and consumer
+//! requests) into the concrete segments of each file it must fetch and keep.
+//! A whole model needs every segment of every file; a partial selection needs
+//! whole files and byte ranges rounded out to whole segments, so the
+//! manifest's segment hashes still verify every byte held.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -12,7 +10,7 @@ use std::fmt;
 use crate::catalog::{Catalog, Model, Pieces, Selection, match_path};
 use crate::store::{FileManifest, Manifest, RangeCheck, RevisionState};
 
-/// An error from [`from_selection`] or [`resolve`]; its text is Go's.
+/// An error from [`from_selection`] or [`resolve`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
 
@@ -126,18 +124,25 @@ pub fn resolve(m: &Manifest, w: &Want) -> Result<Need, Error> {
             // A whole file needs every segment already; a range in it adds
             // only its checksum.
             for r in &fr.ranges {
-                // Go's int64 arithmetic: wraps, and divides toward zero.
-                let end = r.offset.wrapping_add(r.length);
+                if r.offset < 0 || r.length <= 0 {
+                    return Err(Error(format!(
+                        "{k}: {}: range offset {} length {} is outside the file's segments",
+                        fm.path, r.offset, r.length
+                    )));
+                }
+                let Some(end) = r.offset.checked_add(r.length) else {
+                    return Err(Error(format!(
+                        "{k}: {}: range offset {} length {} runs past the file's {} bytes",
+                        fm.path, r.offset, r.length, fm.size
+                    )));
+                };
                 if end > fm.size {
                     return Err(Error(format!(
                         "{k}: {}: range offset {} length {} runs past the file's {} bytes",
                         fm.path, r.offset, r.length, fm.size
                     )));
                 }
-                let (first, last) = (
-                    segment_index(fm, r.offset),
-                    segment_index(fm, end.wrapping_sub(1)),
-                );
+                let (first, last) = (segment_index(fm, r.offset), segment_index(fm, end - 1));
                 let nsegs = fn_.segments.len() as i64;
                 if first < 0 || last >= nsegs {
                     return Err(Error(format!(
@@ -164,8 +169,7 @@ pub fn resolve(m: &Manifest, w: &Want) -> Result<Need, Error> {
     Ok(n)
 }
 
-/// Go's `FileManifest.SegmentIndex`, which may be negative for a negative
-/// offset (the store's version clamps to 0).
+/// Segment index for a non-negative byte offset.
 fn segment_index(fm: &FileManifest, off: i64) -> i64 {
     if fm.segment_size <= 0 {
         return 0;
@@ -468,6 +472,22 @@ mod tests {
             ("missing file", fr("nope", vec![br(0, 1)])),
             ("past the end", fr("config.json", vec![br(5, 6)])),
             ("zero-len file", fr("empty.txt", vec![br(0, 1)])),
+            (
+                "small negative offset",
+                fr("experts/e.safetensors", vec![br(-50, 100)]),
+            ),
+            (
+                "zero length on non-empty file",
+                fr("experts/e.safetensors", vec![br(0, 0)]),
+            ),
+            (
+                "negative length",
+                fr("experts/e.safetensors", vec![br(10, -5)]),
+            ),
+            (
+                "i64 overflow",
+                fr("experts/e.safetensors", vec![br(i64::MAX, 10)]),
+            ),
         ] {
             let res = resolve(
                 &m,

@@ -1,4 +1,4 @@
-//! Dropping file pages from page cache. Port of `uncache_{linux,other}.go`.
+//! Dropping file pages from the OS page cache.
 
 use std::fs::File;
 use std::io;
@@ -10,8 +10,11 @@ use std::io;
 #[cfg(target_os = "linux")]
 pub fn uncache(f: &File, offset: i64, length: i64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // SAFETY: posix_fadvise only reads its integer arguments; the
-    // descriptor is open for as long as `f` is borrowed.
+    // On Linux, `posix_fadvise` interprets `len == 0` as "drop to EOF".
+    if length <= 0 {
+        return Ok(());
+    }
+    // SAFETY: posix_fadvise reads only its integer arguments; `f` stays open across the call.
     let rc =
         unsafe { libc::posix_fadvise(f.as_raw_fd(), offset, length, libc::POSIX_FADV_DONTNEED) };
     if rc != 0 {
@@ -20,8 +23,7 @@ pub fn uncache(f: &File, offset: i64, length: i64) -> io::Result<()> {
     Ok(())
 }
 
-/// A no-op on platforms without `posix_fadvise(DONTNEED)` (notably macOS,
-/// used for local development). Production targets are Linux.
+/// No-op on platforms without `posix_fadvise(DONTNEED)`.
 #[cfg(not(target_os = "linux"))]
 pub fn uncache(_f: &File, _offset: i64, _length: i64) -> io::Result<()> {
     Ok(())

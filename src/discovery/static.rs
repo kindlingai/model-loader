@@ -1,4 +1,4 @@
-//! Port of `static.go`: a fixed, operator-supplied peer list.
+//! Static operator-supplied peer list discovery.
 
 use tokio_util::sync::CancellationToken;
 

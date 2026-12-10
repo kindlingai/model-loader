@@ -1,4 +1,4 @@
-//! Port of `disk_test.go`.
+//! Disk accounting and eviction unit tests.
 
 use std::fs;
 use std::os::unix::fs::FileExt;
@@ -184,4 +184,53 @@ fn revisions_and_allocated_errors() {
         "{err}"
     );
     assert!(st.block_size() > 0);
+}
+
+#[test]
+fn trailing_slash_store_prunes_dirs() {
+    let _c = with_chunk(1);
+    let dir = temp_dir();
+    let root_with_slash = format!("{}/", dir.path().display());
+    let st = Store::open(&root_with_slash).unwrap();
+    let fm = FileManifest {
+        path: "sub/a.bin".into(),
+        size: 16,
+        segment_size: 16,
+        ..Default::default()
+    };
+    let m = Manifest {
+        model: "m".into(),
+        revision: "refs/pr/1".into(),
+        files: vec![fm.clone()],
+        ..Default::default()
+    };
+    st.save_manifest(&m).unwrap();
+    drop(st.ensure_file(&m.model, &m.revision, &fm).unwrap());
+    st.remove_revision(&m.model, &m.revision, &["sub/a.bin"])
+        .unwrap();
+    for sub in ["models", "manifests"] {
+        let left: Vec<_> = fs::read_dir(dir.path().join(sub)).unwrap().collect();
+        assert!(left.is_empty(), "directories left under {sub}: {left:?}");
+    }
+}
+
+#[test]
+fn remove_revision_rejects_traversal() {
+    let _c = with_chunk(1);
+    let parent = temp_dir();
+    let store_dir = parent.path().join("store");
+    let victim = parent.path().join("victim.txt");
+    fs::write(&victim, "keep").unwrap();
+    let st = Store::open(&store_dir).unwrap();
+
+    for (model, rev, paths) in [
+        ("..", "r1", vec!["victim.txt"]),
+        ("m", "../..", vec!["victim.txt"]),
+        ("m", "r1", vec!["../../../../victim.txt"]),
+        ("m", "r1", vec!["."]),
+    ] {
+        let err = st.remove_revision(model, rev, &paths).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
 }

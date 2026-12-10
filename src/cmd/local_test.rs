@@ -1,16 +1,17 @@
-//! Go `cmd/model-loader/local_test.go`.
+//! Local request API listener and `check` probe unit tests.
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 
 use model_loader::server;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
-use super::cmd::local::LocalListener;
-use super::main_test::{ENV, Fixed, args, close_server, set_env, test_server};
+use super::cmd::local::{LocalListener, check_local_with_token};
+use super::main_test::{Fixed, close_server, parse_serve_with_token, test_server};
 use super::*;
 
-/// A short temporary directory: unix socket paths are limited.
+/// Short temporary directory so Unix socket paths stay within `sun_path` limits.
 fn short_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("ml")
@@ -18,8 +19,7 @@ fn short_dir() -> tempfile::TempDir {
         .expect("tempdir")
 }
 
-/// The unix listener inside `ln`, which a test closes without removing the
-/// socket, so it is stale.
+/// Closes a Unix listener without unlinking its path, leaving a stale socket.
 fn leave_stale(ln: LocalListener) {
     match ln {
         LocalListener::Unix(mut l) => {
@@ -30,10 +30,9 @@ fn leave_stale(ln: LocalListener) {
     }
 }
 
-/// A socket left behind: the file is there, nothing serves it.
 fn stale_socket(path: &Path) {
     let l = std::os::unix::net::UnixListener::bind(path).expect("bind");
-    drop(l); // std does not remove the path
+    drop(l);
     assert!(path.exists());
 }
 
@@ -68,7 +67,7 @@ async fn listen_local_socket() {
         err,
         format!("local api: {d}/s.sock is in use by another process")
     );
-    leave_stale(ln); // stale now
+    leave_stale(ln);
     assert!(dir.path().join("s.sock").exists());
     let ln2 = listen_local("unix:s.sock", &d)
         .await
@@ -80,8 +79,7 @@ async fn listen_local_socket() {
     );
     assert!(dir.path().join("s.sock.lock").exists());
 
-    // A live socket of an older model-loader, which takes no lock, is not
-    // taken over either.
+    // Live socket without a lock file is not taken over.
     let old = std::os::unix::net::UnixListener::bind(dir.path().join("old.sock")).expect("bind");
     let err = listen_local("unix:old.sock", &d)
         .await
@@ -93,7 +91,7 @@ async fn listen_local_socket() {
     );
     drop(old);
 
-    // Many starting at once over one stale socket: exactly one wins.
+    // Concurrent starts racing over one stale socket: exactly one wins.
     stale_socket(&dir.path().join("r.sock"));
     for round in 0..20 {
         let mut set = JoinSet::new();
@@ -114,14 +112,30 @@ async fn listen_local_socket() {
     }
 }
 
-/// -check passes only for a local API that answers: not a missing socket,
-/// a stale one no process serves, or a server that answers an error.
+/// A socket whose connect probe fails with `PermissionDenied` (not
+/// `ConnectionRefused`) must NOT be unlinked.
 #[tokio::test]
-async fn check_local_socket() {
-    let _env = ENV.lock().await;
+async fn listen_local_does_not_unlink_on_permission_denied() {
     let dir = short_dir();
     let d = dir.path().to_string_lossy().into_owned();
-    let err = check_local("unix:s.sock", &d)
+    let sock = dir.path().join("denied.sock");
+    let live = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+    // If running as root, connect ignores mode 0000 and succeeds (also refusing to unlink).
+    let res = listen_local("unix:denied.sock", &d).await;
+    assert!(res.is_err(), "expected error probing mode-0000 socket");
+    assert!(sock.exists(), "socket must not be unlinked on probe error");
+
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    drop(live);
+}
+
+#[tokio::test]
+async fn check_local_socket() {
+    let dir = short_dir();
+    let d = dir.path().to_string_lossy().into_owned();
+    let err = check_local_with_token("unix:s.sock", &d, "")
         .await
         .expect_err("check passed with no socket");
     assert_eq!(
@@ -134,45 +148,48 @@ async fn check_local_socket() {
 
     let ln = listen_local("unix:s.sock", &d).await.expect("listen");
     let h = Fixed::new(Some("/requests"), "");
-    let srv = tokio::spawn(ln.serve(h.clone()));
-    check_local("unix:s.sock", &d)
+    let stop = CancellationToken::new();
+    let srv = tokio::spawn(ln.serve(h.clone(), stop.clone()));
+    check_local_with_token("unix:s.sock", &d, "")
         .await
         .expect("check of a served socket");
-    check_local(&format!("unix:{d}/s.sock"), "/nowhere")
+    check_local_with_token(&format!("unix:{d}/s.sock"), "/nowhere", "")
         .await
         .expect("check by absolute path");
     h.status.store(500, Ordering::SeqCst);
-    let err = check_local("unix:s.sock", &d)
+    let err = check_local_with_token("unix:s.sock", &d, "")
         .await
         .expect_err("check passed on a 500");
     assert_eq!(err, "check unix:s.sock: 500 Internal Server Error");
 
     stale_socket(&dir.path().join("stale.sock"));
-    let err = check_local("unix:stale.sock", &d)
+    let err = check_local_with_token("unix:stale.sock", &d, "")
         .await
         .expect_err("check passed on a stale socket");
     assert!(
         err.ends_with("stale.sock: connect: connection refused"),
         "{err}"
     );
-    srv.abort();
+    stop.cancel();
     let _ = srv.await;
 }
 
-/// -check needs no other flags, as a probe has none of the daemon's.
 #[tokio::test]
-async fn check_flag() {
-    let _env = ENV.lock().await;
-    let cfg = parse_flags(&args(&["-check", "unix:/run/x.sock"])).expect("parse_flags");
-    assert_eq!(cfg.check, "unix:/run/x.sock");
+async fn check_subcommand() {
+    let cli = Cli::try_parse_from(["model-loader", "check", "unix:/run/x.sock"]).expect("parse");
+    let Command::Check(c) = cli.command else {
+        panic!("expected check subcommand");
+    };
+    assert_eq!(c.addr, "unix:/run/x.sock");
+
     let (addr, ts) = test_server(Fixed::new(Some("/requests"), "")).await;
-    run(&args(&["-check", &addr]))
+    check_local_with_token(&addr, "/var/lib/model-loader", "")
         .await
-        .expect("run -check of a served API");
+        .expect("check of a served API");
     close_server(ts).await;
-    let err = run(&args(&["-check", &addr]))
+    let err = check_local_with_token(&addr, "/var/lib/model-loader", "")
         .await
-        .expect_err("run -check with nothing listening");
+        .expect_err("check with nothing listening");
     assert_eq!(
         err,
         format!(
@@ -181,34 +198,46 @@ async fn check_flag() {
     );
 }
 
-/// A TCP local API needs a token, and then answers only requests that
-/// carry it; -check sends it.
 #[tokio::test]
 async fn local_token_tcp() {
-    let _env = ENV.lock().await;
-    set_env(LOCAL_TOKEN_ENV, "");
-    let a = args(&[
-        "-mode=both",
-        "-catalog=/tmp/catalog.yaml",
-        "-local-listen=127.0.0.1:0",
-    ]);
-    let err = parse_flags(&a).expect_err("TCP -local-listen with no token");
+    let base = [
+        "model-loader",
+        "serve",
+        "--mode",
+        "both",
+        "--catalog",
+        "/tmp/catalog.toml",
+        "--local-listen",
+        "127.0.0.1:0",
+    ];
+    let err = parse_serve_with_token(&base, "").expect_err("TCP --local-listen with no token");
     assert!(
         err.contains(LOCAL_TOKEN_ENV),
         "{err}, want an error naming {LOCAL_TOKEN_ENV}"
     );
-    let mut unix = a.clone();
-    unix.push("-local-listen=unix:s.sock".into());
-    parse_flags(&unix).expect("unix -local-listen with no token");
-    set_env(LOCAL_TOKEN_ENV, " s3cret\n");
-    parse_flags(&a).expect("TCP -local-listen with a token");
+    parse_serve_with_token(
+        &[
+            "model-loader",
+            "serve",
+            "--mode",
+            "both",
+            "--catalog",
+            "/tmp/catalog.toml",
+            "--local-listen",
+            "unix:s.sock",
+        ],
+        "",
+    )
+    .expect("unix --local-listen with no token");
+    parse_serve_with_token(&base, "s3cret").expect("TCP --local-listen with token");
 
     let h = server::with_token(Fixed::new(None, ""), "s3cret");
     let (addr, ts) = test_server(h).await;
-    check_local(&addr, "").await.expect("check with the token");
+    check_local_with_token(&addr, "", "s3cret")
+        .await
+        .expect("check with the token");
     for tok in ["", "wrong", "s3cret2"] {
-        set_env(LOCAL_TOKEN_ENV, tok);
-        let err = check_local(&addr, "")
+        let err = check_local_with_token(&addr, "", tok)
             .await
             .expect_err("check with a wrong token");
         assert_eq!(
@@ -217,11 +246,9 @@ async fn local_token_tcp() {
             "token {tok:?}"
         );
     }
-    set_env(LOCAL_TOKEN_ENV, "");
     close_server(ts).await;
 }
 
-/// The local API on TCP: listen_local's TCP side, and its address.
 #[tokio::test]
 async fn listen_local_tcp() {
     let ln = listen_local("127.0.0.1:0", "/nowhere")

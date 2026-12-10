@@ -1,4 +1,4 @@
-//! Port of `small_test.go`.
+//! Small-segment encoding, side-file hash, and debounced save tests.
 
 use std::fs;
 use std::os::unix::fs::FileExt;
@@ -281,4 +281,64 @@ fn save_state_soon_flush_and_close() {
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
         "state of a removed revision written back"
     );
+}
+
+#[test]
+fn reverify_no_double_count_partial_side_hashes() {
+    let _c = with_chunk(1 << 20);
+    let dir = temp_dir();
+    let s = Store::open(dir.path()).unwrap();
+    const SEG: usize = 4 << 10;
+    let data: Vec<u8> = (0..4 * SEG).map(|i| (i % 251) as u8).collect();
+    let fm = FileManifest {
+        path: "w".into(),
+        size: data.len() as i64,
+        segment_size: SEG as i64,
+        sha256: hex::encode(Sha256::digest(&data)),
+        ..Default::default()
+    };
+    let m = Manifest {
+        model: "m".into(),
+        revision: "r1".into(),
+        files: vec![fm.clone()],
+        ..Default::default()
+    };
+    let f = s.ensure_file("m", "r1", &fm).unwrap();
+    f.write_all_at(&data, 0).unwrap();
+    let sums = hash_segments(&f, &fm, 0, 2).unwrap(); // only segments 0 and 1 have side hashes
+    f.write_all_at(b"corrupt", 1).unwrap(); // corrupt segment 0 (also breaks whole-file hash)
+    drop(f);
+    s.write_segment_hashes("m", "r1", &fm, 0, &sums).unwrap();
+    let rs = RevisionState::new(&m);
+    for i in 0..4 {
+        rs.mark_segment(&fm, i, "", TRUST_ORIGIN);
+    }
+    assert!(rs.set_complete(&fm));
+    let (dropped, err) = s.reverify(&m, &rs);
+    err.unwrap();
+    assert_eq!(dropped, 4, "must count each dropped segment once");
+    assert!(!rs.file_state(&fm).complete);
+}
+
+#[test]
+fn set_file_state_tracks_lost_and_evict_ignores_corrupt_check_keys() {
+    let _c = with_chunk(1);
+    let (fm, m) = one_file();
+    let rs = RevisionState::new(&m);
+    for i in 0..3 {
+        rs.mark_segment(&fm, i, "", TRUST_MANIFEST);
+    }
+    assert!(rs.set_complete(&fm));
+    assert_eq!(rs.whole(&fm), (true, 0));
+
+    let mut fs = rs.file_state(&fm);
+    fs.complete = false;
+    fs.checked.push(format!("{}+10=0000000000000000", i64::MAX));
+    fs.checked.push("-5+10=0000000000000000".into());
+    fs.checked.push("0+0=0000000000000000".into());
+    rs.set_file_state(fs);
+    assert_eq!(rs.whole(&fm), (false, 1));
+
+    // Must not panic or overflow on malformed check keys during eviction.
+    rs.evict_segment(&fm, 0);
 }

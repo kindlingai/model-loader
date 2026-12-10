@@ -33,7 +33,7 @@ fn test_parse_valid() {
     assert_eq!(m.size_hint, 19400000000);
 }
 
-// Beyond the Go tests: yaml.v3 merge keys (review S3).
+// Beyond the Go tests: yaml.v3 merge keys.
 #[test]
 fn parse_merge_keys() {
     // Unknown keys are still refused on this path.

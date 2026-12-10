@@ -377,11 +377,11 @@ async fn scale_segments() {
     st.save_manifest(&m).expect("save manifest");
     let (ts, body, _, _pd) = rb_peer(&st, &m, &rs, "spark-01").await;
     let ctx = Ctx::new(CancellationToken::new());
+    // Built first: loading the system roots is not the request's cost.
+    let pc = PeerClient::new(None);
     let before = TOTAL.load(Ordering::Relaxed);
     let t0 = Instant::now();
-    let resp = PeerClient::new(None)
-        .segments(&ctx, &ts.addr, &m.model, &m.revision)
-        .await;
+    let resp = pc.segments(&ctx, &ts.addr, &m.model, &m.revision).await;
     let took = t0.elapsed();
     let alloc_mb = (TOTAL.load(Ordering::Relaxed) - before) as f64 / 1e6;
     let resp = match resp {

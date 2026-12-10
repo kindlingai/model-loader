@@ -331,7 +331,7 @@ fn decode_yaml<T: DeserializeOwned + Default>(data: &[u8]) -> Result<T, String> 
         return Err("EOF".to_string());
     }
     if let Some(mut v) = with_merge_keys(data) {
-        // yaml.v3 applies `<<` merge keys (review S3).
+        // yaml.v3 applies `<<` merge keys; shared catalog anchors need them.
         v.apply_merge().map_err(|e| e.to_string())?;
         return Option::<T>::deserialize(v)
             .map(Option::unwrap_or_default)

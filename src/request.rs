@@ -185,7 +185,7 @@ impl Request {
 }
 
 /// Decodes a saved request as Go's json.Unmarshal does: unknown fields,
-/// nested ones too, are ignored, so a newer file keeps its pins (review S4).
+/// nested ones too, are ignored, so a newer file keeps its pins.
 fn from_json_saved(data: &[u8]) -> Result<Request, String> {
     use serde_json::Value;
     let mut v: Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
@@ -691,8 +691,8 @@ mod tests {
         );
     }
 
-    // A saved request with unknown nested keys still loads, as in Go
-    // (review S4); the local API still refuses them.
+    // A saved request with unknown nested keys still loads, as in Go;
+    // the local API still refuses them.
     #[test]
     fn saved_request_ignores_unknown_keys() {
         let dir = tempfile::tempdir().expect("tempdir");

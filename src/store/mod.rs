@@ -542,7 +542,7 @@ impl Store {
                 }
             }
             // complete first: only a complete file is hashed whole, as in
-            // Go (review S2).
+            // Go; a partial file of hundreds of GB is never hashed.
             let whole_bad = || match &f {
                 None => true,
                 Some(f) => {

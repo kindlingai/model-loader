@@ -46,7 +46,7 @@ pub fn client_builder(http2: bool) -> reqwest::ClientBuilder {
         return b.http1_only();
     }
     // Go's HTTP/2 transport windows: 4 MiB a stream, 1 GiB a connection.
-    // hyper's smaller defaults cap throughput at high RTT (review S5).
+    // hyper's smaller defaults cap throughput at high RTT.
     b.http2_initial_stream_window_size(H2_STREAM_WINDOW)
         .http2_initial_connection_window_size(H2_CONN_WINDOW)
 }

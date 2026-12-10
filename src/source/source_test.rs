@@ -508,7 +508,8 @@ async fn test_new_client_http2() {
 }
 
 // Origins are trusted through the system roots, as Go's default
-// Transport does: SSL_CERT_FILE adds a private CA (review M2).
+// Transport does: SSL_CERT_FILE adds a private CA,
+// as a mirror or proxy behind a company CA needs.
 // testdata/test-ca.pem signed test-leaf.der (localhost, 127.0.0.1).
 #[tokio::test]
 async fn system_roots_trust_ssl_cert_file() {

@@ -406,8 +406,7 @@ async fn daemon_wan_resumes_cut_off_file() {
     );
 }
 
-/// A pass that panics frees its busy key, so later ticks still run it
-/// (review M1).
+/// A pass that panics frees its busy key, so later ticks still run it.
 #[tokio::test]
 async fn busy_key_freed_on_panic() {
     let busy: super::Busy = Default::default();

@@ -82,33 +82,18 @@ pub(crate) fn punch_hole(f: &File, offset: i64, length: i64) -> io::Result<()> {
     }
 }
 
-/// Frees the disk blocks under `[offset, offset+length)` of `f` on NTFS: marks
-/// the file sparse, then zeroes the range, which deallocates whole clusters.
-/// The size is kept and the range reads as zeros; `f` must be open for writing.
+/// Marks `f` sparse on NTFS, so extending it with `set_len` allocates nothing
+/// and the disk it uses is only the bytes written. `f` must be open for writing.
 #[cfg(windows)]
-pub(crate) fn punch_hole(f: &File, offset: i64, length: i64) -> io::Result<()> {
+pub(crate) fn set_sparse(f: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::IO::DeviceIoControl;
-    use windows_sys::Win32::System::Ioctl::{
-        FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA,
-    };
-    if offset < 0 || length <= 0 {
-        return Ok(());
-    }
-    let end = offset
-        .checked_add(length)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let h = f.as_raw_handle();
-    let zero = FILE_ZERO_DATA_INFORMATION {
-        FileOffset: offset,
-        BeyondFinalZero: end,
-    };
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
     let mut returned = 0u32;
-    // SAFETY: `h` stays open across both calls; the sparse call takes no input
-    // buffer and the zero-data call reads one valid `FILE_ZERO_DATA_INFORMATION`.
-    unsafe {
-        if DeviceIoControl(
-            h,
+    // SAFETY: `f` stays open across the call, which takes no input or output buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle(),
             FSCTL_SET_SPARSE,
             std::ptr::null(),
             0,
@@ -116,20 +101,50 @@ pub(crate) fn punch_hole(f: &File, offset: i64, length: i64) -> io::Result<()> {
             0,
             &mut returned,
             std::ptr::null_mut(),
-        ) == 0
-            || DeviceIoControl(
-                h,
-                FSCTL_SET_ZERO_DATA,
-                (&raw const zero).cast(),
-                std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Frees the disk blocks under `[offset, offset+length)` of `f` on NTFS: marks
+/// the file sparse, then zeroes the range, which deallocates whole clusters.
+/// The size is kept and the range reads as zeros; `f` must be open for writing.
+#[cfg(windows)]
+pub(crate) fn punch_hole(f: &File, offset: i64, length: i64) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
+    if offset < 0 || length <= 0 {
+        return Ok(());
+    }
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    set_sparse(f)?;
+    let zero = FILE_ZERO_DATA_INFORMATION {
+        FileOffset: offset,
+        BeyondFinalZero: end,
+    };
+    let mut returned = 0u32;
+    // SAFETY: `f` stays open across the call, which reads one valid
+    // `FILE_ZERO_DATA_INFORMATION` and has no output buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle(),
+            FSCTL_SET_ZERO_DATA,
+            (&raw const zero).cast(),
+            std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

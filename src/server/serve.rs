@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -68,6 +70,7 @@ pub async fn serve_tcp(
 }
 
 /// Serves HTTP/1.1 on unix socket listener `ln` until `shutdown` is cancelled.
+#[cfg(unix)]
 pub async fn serve_unix(
     ln: UnixListener,
     h: Arc<dyn Handler>,

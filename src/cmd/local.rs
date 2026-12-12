@@ -1,10 +1,14 @@
 //! Local request API listener (`--local-listen`) and health probe (`check`):
 //! either a Unix domain socket guarded by a lock file, or TCP with a bearer token.
 
+#[cfg(unix)]
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,11 +19,15 @@ use hyper_util::rt::TokioIo;
 use model_loader::env::local_token;
 use model_loader::server::{self, Handler};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::net::{self, errno_text};
+#[cfg(unix)]
+use super::net::errno_text;
+use super::net::{self};
 
 /// Timeout for `model-loader check`.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -37,6 +45,7 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 /// Resolves `unix:PATH` relative to `store_dir` unless absolute; returns `None` for TCP.
+#[cfg(unix)]
 fn unix_path(addr: &str, store_dir: &str) -> Option<String> {
     let path = addr.strip_prefix("unix:")?;
     if path.starts_with('/') || store_dir.is_empty() {
@@ -59,22 +68,21 @@ pub async fn check_local(addr: &str, store_dir: &str) -> Result<(), String> {
 
 /// Probes the local request API at `addr` with an explicit bearer `token`
 /// (empty for unauthenticated probes), returning `Ok(())` on HTTP 200.
+#[cfg_attr(windows, allow(unused_variables))]
 pub async fn check_local_with_token(
     addr: &str,
     store_dir: &str,
     token: &str,
 ) -> Result<(), String> {
-    let path = unix_path(addr, store_dir);
     let get = async {
-        match &path {
-            Some(path) => {
-                let c = UnixStream::connect(path)
-                    .await
-                    .map_err(|e| format!("dial unix {path}: connect: {}", errno_text(&e)))?;
-                get_requests(c, token).await
-            }
-            None => get_requests(net::dial_tcp(addr).await?, token).await,
+        #[cfg(unix)]
+        if let Some(path) = unix_path(addr, store_dir) {
+            let c = UnixStream::connect(&path)
+                .await
+                .map_err(|e| format!("dial unix {path}: connect: {}", errno_text(&e)))?;
+            return get_requests(c, token).await;
         }
+        get_requests(net::dial_tcp(addr).await?, token).await
     };
     let status = match tokio::time::timeout(CHECK_TIMEOUT, get).await {
         Err(_) => {
@@ -128,6 +136,7 @@ pub enum LocalListener {
     /// TCP `host:port`.
     Tcp(TcpListener),
     /// Unix socket with its exclusive lock file.
+    #[cfg(unix)]
     Unix(LockedListener),
 }
 
@@ -136,6 +145,7 @@ impl LocalListener {
     pub fn addr(&self) -> String {
         match self {
             LocalListener::Tcp(ln) => ln.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+            #[cfg(unix)]
             LocalListener::Unix(l) => l.path.clone(),
         }
     }
@@ -145,6 +155,7 @@ impl LocalListener {
     pub async fn serve(self, h: Arc<dyn Handler>, stop: CancellationToken) -> io::Result<()> {
         match self {
             LocalListener::Tcp(ln) => server::serve_tcp(ln, h, stop).await,
+            #[cfg(unix)]
             LocalListener::Unix(mut l) => {
                 let Some(ln) = l.ln.take() else {
                     return Ok(());
@@ -156,6 +167,7 @@ impl LocalListener {
 }
 
 /// Unix socket listener holding an exclusive `flock` on `PATH.lock` until dropped.
+#[cfg(unix)]
 pub struct LockedListener {
     ln: Option<UnixListener>,
     path: String,
@@ -163,6 +175,7 @@ pub struct LockedListener {
     lock: Option<File>,
 }
 
+#[cfg(unix)]
 impl LockedListener {
     #[cfg(test)]
     pub fn listener(&self) -> Option<&UnixListener> {
@@ -175,6 +188,7 @@ impl LockedListener {
     }
 }
 
+#[cfg(unix)]
 impl Drop for LockedListener {
     fn drop(&mut self) {
         drop(self.ln.take());
@@ -186,6 +200,7 @@ impl Drop for LockedListener {
 }
 
 /// Acquires a non-blocking exclusive `flock` on `fd`, retrying on `EINTR`.
+#[cfg(unix)]
 fn flock_exclusive_nb(fd: i32) -> io::Result<()> {
     loop {
         // SAFETY: `fd` is owned by the caller's open `File`.
@@ -203,10 +218,18 @@ fn flock_exclusive_nb(fd: i32) -> io::Result<()> {
 
 /// Binds the local request API on `addr`: `unix:PATH` (relative to `store_dir`
 /// unless absolute) or TCP `host:port`.
+#[cfg_attr(windows, allow(unused_variables))]
 pub async fn listen_local(addr: &str, store_dir: &str) -> Result<LocalListener, String> {
-    let Some(path) = unix_path(addr, store_dir) else {
-        return net::listen_tcp(addr).await.map(LocalListener::Tcp);
-    };
+    #[cfg(unix)]
+    if let Some(path) = unix_path(addr, store_dir) {
+        return listen_unix(path).await;
+    }
+    net::listen_tcp(addr).await.map(LocalListener::Tcp)
+}
+
+/// Binds the Unix socket at `path` under an exclusive lock on `PATH.lock`.
+#[cfg(unix)]
+async fn listen_unix(path: String) -> Result<LocalListener, String> {
     let lock_path = format!("{path}.lock");
     let lock = std::fs::OpenOptions::new()
         .read(true)
@@ -236,6 +259,7 @@ pub async fn listen_local(addr: &str, store_dir: &str) -> Result<LocalListener, 
 
 /// Binds a mode-0660 Unix socket at `path`, unlinking a stale socket only when
 /// connecting to it fails with `ConnectionRefused`.
+#[cfg(unix)]
 async fn listen_socket(path: &str) -> Result<UnixListener, String> {
     if let Ok(info) = std::fs::symlink_metadata(path) {
         if !info.file_type().is_socket() {

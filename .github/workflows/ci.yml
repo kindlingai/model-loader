@@ -109,7 +109,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: test
-        run: cargo nextest run --locked
+        run: cargo nextest run --locked --no-fail-fast
 
       - name: build release binary
         run: |

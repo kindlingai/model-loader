@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cmd::local::{check_local, listen_local};
-use cmd::net::{errno_text, listen_tcp, parse_positive_duration, split_host_port};
+use cmd::net::{listen_tcp, parse_positive_duration, split_host_port};
 use model_loader::daemon;
 use model_loader::discovery::{
     DEFAULT_MENTAT_URL, Discoverer, K8sDns, Mentat, MentatHolding, MentatRecord, Multi, Static,
@@ -24,6 +24,12 @@ use tokio_util::sync::CancellationToken;
 
 /// Default LAN HTTP port.
 const DEFAULT_PORT: u16 = 7762;
+
+/// Default local request API address: a unix socket where they exist, loopback TCP otherwise.
+#[cfg(unix)]
+const DEFAULT_LOCAL_LISTEN: &str = "unix:model-loader.sock";
+#[cfg(windows)]
+const DEFAULT_LOCAL_LISTEN: &str = "127.0.0.1:7763";
 
 /// Binary version printed by `--version` / `-V`.
 const VERSION: &str = match option_env!("MODEL_LOADER_VERSION") {
@@ -191,7 +197,7 @@ struct ServeArgs {
     dedup: DedupMode,
 
     /// Local request API listen address (`unix:PATH` relative to `--store`, or `host:port`; empty disables).
-    #[arg(long, value_name = "ADDR", default_value = "unix:model-loader.sock")]
+    #[arg(long, value_name = "ADDR", default_value = DEFAULT_LOCAL_LISTEN)]
     local_listen: String,
 
     /// Comma-separated `host:port` peers to relay for.
@@ -234,6 +240,13 @@ fn validate_serve(args: ServeArgs, tok: &str) -> Result<ValidatedServe, String> 
         )
     {
         errs.push(format!("--mentat-url, --mentat-port: {e}"));
+    }
+    #[cfg(windows)]
+    if args.local_listen.starts_with("unix:") {
+        errs.push(format!(
+            "--local-listen {}: unix sockets are not available on Windows; use host:port with {LOCAL_TOKEN_ENV}",
+            args.local_listen
+        ));
     }
     if !args.local_listen.is_empty() && !args.local_listen.starts_with("unix:") && tok.is_empty() {
         errs.push(format!(
@@ -280,6 +293,7 @@ fn main() -> ExitCode {
     // Store files are created 0644 and directories 0755 so local consumers
     // running under another user can read materialized weights.
     // SAFETY: umask sets only this process's file mode creation mask.
+    #[cfg(unix)]
     unsafe {
         libc::umask(0o022);
     }
@@ -292,6 +306,9 @@ fn main() -> ExitCode {
             return ExitCode::from(e.exit_code() as u8);
         }
     };
+
+    #[cfg(windows)]
+    let cli = slash_paths(cli);
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -313,6 +330,16 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// The store layer splits paths on `/` only, which Windows accepts too.
+#[cfg(windows)]
+fn slash_paths(mut cli: Cli) -> Cli {
+    if let Command::Serve(args) = &mut cli.command {
+        args.store = args.store.replace('\\', "/");
+        args.catalog = args.catalog.replace('\\', "/");
+    }
+    cli
 }
 
 async fn run_command(cmd: Command) -> Result<(), String> {
@@ -556,6 +583,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// Returns a token cancelled on the first SIGINT or SIGTERM.
+#[cfg(unix)]
 fn notify_signals() -> io::Result<(CancellationToken, JoinHandle<()>)> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut int = signal(SignalKind::interrupt())?;
@@ -572,7 +600,28 @@ fn notify_signals() -> io::Result<(CancellationToken, JoinHandle<()>)> {
     Ok((ctx, watcher))
 }
 
+/// Returns a token cancelled on the first Ctrl-C.
+#[cfg(windows)]
+fn notify_signals() -> io::Result<(CancellationToken, JoinHandle<()>)> {
+    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    let ctx = CancellationToken::new();
+    let done = ctx.clone();
+    let watcher = tokio::spawn(async move {
+        ctrl_c.recv().await;
+        done.cancel();
+    });
+    Ok((ctx, watcher))
+}
+
+#[cfg(windows)]
 fn hostname() -> Result<String, String> {
+    model_loader::env::computer_name()
+        .ok_or_else(|| "hostname: COMPUTERNAME is not set".to_string())
+}
+
+#[cfg(unix)]
+fn hostname() -> Result<String, String> {
+    use cmd::net::errno_text;
     if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
         let s = s.strip_suffix('\n').unwrap_or(&s);
         if !s.is_empty() {

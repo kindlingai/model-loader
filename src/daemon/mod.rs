@@ -281,6 +281,10 @@ pub struct Config {
 
     /// The store.
     pub store: Store,
+    /// Other stores to read, never initialized or modified.
+    pub seed_stores: Vec<PathBuf>,
+    /// If nonempty, reload this catalog before every selection.
+    pub catalog_path: String,
     /// The catalog.
     pub catalog: Catalog,
     /// What this node wants.
@@ -358,6 +362,8 @@ impl Config {
             sources,
             discoverer,
             selection_path: String::new(),
+            seed_stores: Vec::new(),
+            catalog_path: String::new(),
             peers: None,
             max_concurrent_transfers: 0,
             verify_on_start: false,
@@ -413,6 +419,8 @@ pub struct Daemon {
     roles: Vec<String>,
     store: Store,
     catalog: RwLock<Arc<Catalog>>,
+    seed_stores: Vec<PathBuf>,
+    catalog_path: String,
     sources: Arc<source::Registry>,
     discoverer: RwLock<Arc<dyn Discoverer>>,
     selection_path: Option<PathBuf>,
@@ -477,6 +485,8 @@ impl Daemon {
             roles: cfg.roles,
             store: cfg.store,
             catalog: RwLock::new(Arc::new(cfg.catalog)),
+            seed_stores: cfg.seed_stores,
+            catalog_path: cfg.catalog_path,
             sources: Arc::new(cfg.sources),
             discoverer: RwLock::new(cfg.discoverer),
             selection_path: Some(PathBuf::from(cfg.selection_path))
@@ -540,8 +550,7 @@ impl Daemon {
             .clone()
     }
 
-    /// Replaces the catalog (tests do; Go assigns `cfg.Catalog`).
-    #[cfg(test)]
+    // Registry::for_model dispatches on each new model, not on cached catalog entries.
     fn set_catalog(&self, c: Catalog) {
         *self.catalog.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(c);
     }
@@ -766,11 +775,15 @@ impl Daemon {
     /// place and returns its error alongside the wants.
     async fn refresh_wants(&self) -> (Vec<Want>, Option<Error>) {
         let d = self.arc();
-        let sel_err = match blocking(move || d.reload_selection()).await {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e),
-            Err(e) => Some(e),
-        };
+        let sel_err = blocking(move || {
+            Error::join(
+                [d.reload_catalog().err(), d.reload_selection().err()]
+                    .into_iter()
+                    .flatten(),
+            )
+        })
+        .await
+        .unwrap_or_else(Some);
         let sel = self.selection();
         let (sel, prio) = self.with_requests(&sel);
         let (mut wants, err) = want::from_selection(&self.catalog(), &sel);
@@ -780,6 +793,15 @@ impl Daemon {
             wants,
             Error::join(sel_err.into_iter().chain(err.map(Error::from))),
         )
+    }
+
+    fn reload_catalog(&self) -> Result<(), Error> {
+        if !self.catalog_path.is_empty() {
+            let catalog =
+                crate::catalog::load(&self.catalog_path).map_err(|e| Error::other(e.0))?;
+            self.set_catalog(catalog);
+        }
+        Ok(())
     }
 
     fn reload_selection(&self) -> Result<(), Error> {

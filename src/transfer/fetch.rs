@@ -207,6 +207,8 @@ pub type OrderFn = Arc<dyn Fn(usize) -> Vec<usize> + Send + Sync>;
 /// fetcher in order, one segment at a time.
 #[derive(Clone, Default)]
 pub struct Options {
+    /// Offset into the runs so peers start with different segments.
+    pub start: usize,
     /// Marks the segments to fetch. `None` means every segment.
     pub need: Option<Vec<bool>>,
     /// If set, returns the indices into the fetchers to try for segment i,
@@ -350,7 +352,11 @@ pub async fn fetch_file(
         whole: whole_for(&path, &fm),
         stats: opts.stats.clone().unwrap_or_default(),
     };
-    let runs = group_runs(&fm, &todo, &|i| job.order(i));
+    let mut runs = group_runs(&fm, &todo, &|i| job.order(i));
+    let count = runs.len();
+    if count > 1 {
+        runs.rotate_left(opts.start % count);
+    }
     let job = Job { runs, ..job };
     workers = workers.min(job.runs.len().max(1));
     let expecting = match &job.whole {

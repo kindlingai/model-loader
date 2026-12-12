@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::transfer::SeedFetcher;
 use futures_util::future::join_all;
+use tokio::time::Instant;
 
 use super::pull::at_commit;
 use super::{Daemon, Error};
@@ -29,8 +31,10 @@ pub(super) const AVAILABILITY_QUERIES: usize = 8;
 /// The places a node can fetch m's segments from: every known LAN peer,
 /// then this node's own WAN source if it may use one, with what each peer
 /// reported holding.
-#[derive(Default)]
 pub(super) struct Sources {
+    pub(super) built_at: Instant,
+    pub(super) seeds: std::ops::Range<usize>,
+    pub(super) wan_eligible: bool,
     pub(super) fetchers: Vec<Arc<dyn Fetcher>>,
     /// What peer k holds, or `None` when it did not say (an older version,
     /// or the query failed). Unused past the peers.
@@ -47,6 +51,23 @@ pub(super) struct Sources {
     /// it: a root filling a pull asks them with X-No-Pull, so they could
     /// only answer 416.
     pub(super) holders_only: bool,
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self {
+            built_at: Instant::now(),
+            seeds: 0..0,
+            wan_eligible: false,
+            fetchers: vec![],
+            avail: vec![],
+            whole: vec![],
+            link: vec![],
+            relays: vec![],
+            peers: 0,
+            holders_only: false,
+        }
+    }
 }
 
 impl Daemon {
@@ -66,6 +87,19 @@ impl Daemon {
         w: &Want,
     ) -> Result<Arc<Manifest>, Error> {
         let m = &w.model;
+        for root in &self.seed_stores {
+            if let Some(e) = ctx.err() {
+                return Err(e.into());
+            }
+            let seed = SeedFetcher::new(root, m);
+            if let Some(mf) = super::blocking(move || seed.manifest()).await? {
+                return self
+                    .save_manifest_async(mf)
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| Error::other(format!("save seed manifest: {e}")));
+            }
+        }
         if let Ok(peers) = self.discoverer().peers(&ctx.cancel).await {
             for p in peers {
                 if let Some(e) = ctx.err() {
@@ -128,6 +162,8 @@ impl Daemon {
             link: peers.iter().map(|p| p.link).collect(),
             relays: vec![Vec::new(); n],
             peers: n,
+            seeds: n..n + self.seed_stores.len(),
+            wan_eligible: self.is_wan_eligible(),
             ..Sources::default()
         };
         for p in &peers {
@@ -177,7 +213,11 @@ impl Daemon {
                 s.whole[k] = whole;
             }
         }
-        if self.is_wan_eligible()
+        for root in &self.seed_stores {
+            s.fetchers.push(Arc::new(SeedFetcher::new(root, m)));
+        }
+        s.built_at = Instant::now();
+        if s.wan_eligible
             && let Ok(src) = self.sources.for_model(m)
         {
             s.fetchers.push(Arc::new(WanFetcher {
@@ -205,13 +245,8 @@ impl Daemon {
 }
 
 impl Sources {
-    /// For each segment of fm, the sources to try: the plain peers that
-    /// hold it, then the roots that hold it, each group starting at a
-    /// different node for each segment so that consecutive segments come
-    /// from different nodes at once; then peers that did not say what they
-    /// hold; then roots that do not hold it (a root can pull it from the
-    /// origin); then the other peers, in case they gained it since they
-    /// were asked; and last this node's own WAN source.
+    /// Try seeds, holders, then unknowns. A peer gives non-holders one
+    /// more chance before triggering a root pull. WAN always comes last.
     ///
     /// A relay that relays a node holding the segment goes after the
     /// holders this node reaches at a preferred address and before every
@@ -264,6 +299,7 @@ impl Sources {
             }
         }
         let mut out = Vec::with_capacity(self.fetchers.len());
+        out.extend(self.seeds.clone());
         append_rotated(&mut out, &peer_holders, rot);
         append_rotated(&mut out, &root_holders, rot);
         append_rotated(&mut out, &relays, rot);
@@ -271,10 +307,13 @@ impl Sources {
         append_rotated(&mut out, &far_roots, rot);
         out.extend(unknown);
         if !self.holders_only {
+            if !self.wan_eligible {
+                std::mem::swap(&mut roots, &mut others);
+            }
             out.extend(roots);
             out.extend(others);
         }
-        out.extend(self.peers..self.fetchers.len());
+        out.extend(self.seeds.end..self.fetchers.len());
         out
     }
 

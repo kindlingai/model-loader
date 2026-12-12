@@ -684,6 +684,7 @@ impl Daemon {
         let pctx = ctx.without_cancel().with_no_pull();
         let _writing = self.writing_async(&m.name, &m.revision, fm).await;
         let opts = transfer::Options {
+            start: crate::xxh64::sum64(self.node_id.as_bytes()) as usize,
             need: Some(need),
             order: Some(srcs.order(fm)),
             save_soon: true,

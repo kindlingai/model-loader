@@ -266,7 +266,7 @@ fn file_stream(f: File, off: i64, length: i64) -> super::ByteStream {
 /// The sha256 and trust this node holds for each segment of `[start,
 /// end)`, when it is whole segments, at most [`MAX_CLAIM_SEGMENTS`], and it
 /// has a sha256 for every one; `None` otherwise.
-fn claims(
+pub(crate) fn claims(
     st: &Store,
     m: &Manifest,
     fm: &FileManifest,

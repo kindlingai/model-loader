@@ -14,7 +14,9 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-pub use super::serve::{serve_tcp, serve_unix};
+pub use super::serve::serve_tcp;
+#[cfg(unix)]
+pub use super::serve::serve_unix;
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 pub type RequestBody = BoxBody<Bytes, io::Error>;

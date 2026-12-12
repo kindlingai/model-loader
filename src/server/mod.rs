@@ -36,9 +36,11 @@ use crate::catalog::nullable;
 use crate::request::gotime;
 use crate::store::{FileManifest, Manifest, RevisionState, Store};
 
+#[cfg(unix)]
+pub use http::serve_unix;
 pub use http::{
     Body, ByteStream, DoneFn, Handler, OnDrop, Reply, Request, RequestBody, serve_request,
-    serve_tcp, serve_unix,
+    serve_tcp,
 };
 pub use local::{
     CatalogModel, CatalogSource, RequestStatus, Requests, STATE_INVALID, new_local, with_token,

@@ -26,8 +26,9 @@ pub(crate) fn parse_serve_with_token(argv: &[&str], token: &str) -> Result<Valid
     validate_serve(*args, token)
 }
 
+/// Windows defaults the local API to loopback TCP, which needs a token.
 fn parse_serve(argv: &[&str]) -> Result<ValidatedServe, String> {
-    parse_serve_with_token(argv, "")
+    parse_serve_with_token(argv, if cfg!(windows) { "test-token" } else { "" })
 }
 
 /// Fixed HTTP handler for local test servers.
@@ -706,7 +707,14 @@ async fn serve_errors() {
     .expect("parse");
     assert_eq!(
         serve(cfg, Some(CancellationToken::new())).await,
-        Err("load catalog: open /nonexistent/catalog.toml: no such file or directory".to_string())
+        Err(format!(
+            "load catalog: open /nonexistent/catalog.toml: {}",
+            if cfg!(windows) {
+                "the system cannot find the path specified."
+            } else {
+                "no such file or directory"
+            }
+        ))
     );
     let sel = dir.path().join("sel.toml");
     std::fs::write(&sel, "wanted = [\n").expect("write");

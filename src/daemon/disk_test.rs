@@ -17,9 +17,8 @@ use crate::server::{self, Cataloger, STATE_ERROR, STATE_READY, StatusProvider, S
 use crate::store::{FileManifest, Store, TRUST_MANIFEST};
 use crate::transfer::Ctx;
 
-/// The segment size of the models here: whole filesystem blocks, as the
-/// store's use is counted in allocated blocks.
-const SEG: i64 = 16 << 10;
+/// Each eviction must free a whole allocation unit. NTFS punches 64 KiB runs.
+const SEG: i64 = if cfg!(windows) { 64 << 10 } else { 16 << 10 };
 const SEGU: usize = SEG as usize;
 
 const ALL10: &str = "1111111111";

@@ -2,9 +2,11 @@
 //! tracking, hole punching for evicted segments, and disk budgets.
 
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::FileType;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -86,15 +88,67 @@ struct Id {
     revision: String,
 }
 
-fn allocated_path(path: &str) -> i64 {
+#[cfg(unix)]
+pub(super) fn allocated_path(path: &str) -> i64 {
     match std::fs::symlink_metadata(path) {
         Ok(md) => md.blocks() as i64 * 512,
         Err(_) => 0,
     }
 }
 
+/// NUL-terminated UTF-16 form of `path` for the Win32 wide-character APIs.
+#[cfg(windows)]
+fn wide(path: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Bytes actually allocated on disk for `path` (sparse- and compression-aware), 0 on error.
+#[cfg(windows)]
+pub(super) fn allocated_path(path: &str) -> i64 {
+    use windows_sys::Win32::Foundation::{NO_ERROR, SetLastError};
+    use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+    let w = wide(path);
+    let mut high = 0u32;
+    // SAFETY: `w` is NUL-terminated; `high` is valid writable storage. The last
+    // error is cleared first because INVALID_FILE_SIZE is also a valid low word.
+    let low = unsafe {
+        SetLastError(NO_ERROR);
+        GetCompressedFileSizeW(w.as_ptr(), &mut high)
+    };
+    if low == INVALID_FILE_SIZE && io::Error::last_os_error().raw_os_error() != Some(0) {
+        return 0;
+    }
+    ((u64::from(high) << 32) | u64::from(low)) as i64
+}
+
+/// Queries filesystem block size and total blocks for `path` via `GetDiskFreeSpaceExW`.
+#[cfg(windows)]
+fn statfs(path: &str) -> io::Result<(i64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let w = wide(path);
+    let mut total = 0u64;
+    // SAFETY: `w` is NUL-terminated; null out-pointers are allowed and `total` is writable.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut total,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((4096, total / 4096))
+}
+
 /// Queries filesystem block size and total blocks for `path` via `statfs(2)`,
 /// retrying on `EINTR`.
+#[cfg(unix)]
 fn statfs(path: &str) -> io::Result<(i64, u64)> {
     let c = CString::new(path).map_err(|_| osx::errno(libc::EINVAL))?;
     // SAFETY: zero-initialized `libc::statfs` populated by `libc::statfs`.

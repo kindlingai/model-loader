@@ -99,7 +99,7 @@ fn evict_segment() {
     drop(f);
     let before = st.file_allocated(&m.model, &m.revision, "f");
     let r = st.free_segment(&m.model, &m.revision, &fm, 0, false);
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         assert!(
             r.is_err(),
             "FreeSegment says it freed space it cannot free here"

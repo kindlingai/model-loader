@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/kindlingai/model-loader/compare/v0.2.2...v0.2.3) (2026-12-12)
+
+
+### Features
+
+* add read-only seed stores and refresh fleet sources and catalogs ([#87](https://github.com/kindlingai/model-loader/issues/87)) ([e6dba62](https://github.com/kindlingai/model-loader/commit/e6dba62ece97b3a80d9f5298d795de60b9cec089))
+
 ## [0.2.2](https://github.com/kindlingai/model-loader/compare/v0.2.1...v0.2.2) (2026-12-12)
 
 

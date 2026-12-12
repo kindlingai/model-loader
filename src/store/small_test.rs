@@ -1,7 +1,7 @@
 //! Small-segment encoding, side-file hash, and debounced save tests.
 
+use crate::store::FileAt;
 use std::fs;
-use std::os::unix::fs::FileExt;
 use std::time::Duration;
 
 use serde_json::Value;

@@ -1,9 +1,10 @@
 //! Store unit tests.
 
+use crate::store::FileAt;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use super::testutil::{temp_dir, with_chunk};
 use super::*;

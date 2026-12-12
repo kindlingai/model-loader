@@ -423,7 +423,7 @@ async fn slash_revision_endpoints() {
         .unwrap();
     st.save_manifest(&m).unwrap();
     let f = st.ensure_file("m", "refs/pr/1", &m.files[0]).unwrap();
-    std::os::unix::fs::FileExt::write_all_at(&f, CONTENT, 0).unwrap();
+    crate::store::FileAt::write_all_at(&f, CONTENT, 0).unwrap();
     drop(f);
     let rs = st.load_state(&m).unwrap();
     let mut fs = rs.file_state(&m.files[0]);

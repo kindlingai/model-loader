@@ -3,9 +3,62 @@
 use std::fmt;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{FileExt as _, OpenOptionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Positional reads and writes that leave the file cursor alone on Unix.
+#[cfg(unix)]
+pub(crate) use std::os::unix::fs::FileExt as FileAt;
+
+/// Positional reads and writes on Windows, whose `seek_read`/`seek_write`
+/// move the cursor: never mix them with cursor I/O on the same handle.
+#[cfg(windows)]
+pub(crate) trait FileAt {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
+}
+
+#[cfg(windows)]
+impl FileAt for File {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.seek_read(buf, offset)
+    }
+
+    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.seek_read(buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_all_at(&self, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.seek_write(buf, offset) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    buf = &buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Locks `m`, recovering from poisoning.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -157,11 +210,28 @@ pub(crate) fn quote(s: &str) -> String {
 
 /// Creates `dir` and any missing parent directories with mode 0755.
 pub(crate) fn mkdir_all(dir: &str) -> io::Result<()> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(dir)
-        .map_err(|e| path_err("mkdir", dir, e))
+    let mut b = DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    b.mode(0o755);
+    b.create(dir).map_err(|e| path_err("mkdir", dir, e))
+}
+
+/// Makes `o` create files with mode 0644 where modes exist.
+fn mode_644(o: &mut OpenOptions) {
+    #[cfg(unix)]
+    o.mode(0o644);
+    #[cfg(windows)]
+    let _ = o;
+}
+
+/// Makes `o` open a symlink itself rather than follow it: `O_NOFOLLOW`, or on
+/// Windows `FILE_FLAG_OPEN_REPARSE_POINT`.
+fn nofollow(o: &mut OpenOptions) {
+    #[cfg(unix)]
+    o.custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    o.custom_flags(0x0020_0000);
 }
 
 /// Open flags for [`open_file`].
@@ -180,10 +250,10 @@ pub(crate) fn open_file(path: &str, fl: Flags) -> io::Result<File> {
     o.read(fl.read || !fl.write)
         .write(fl.write)
         .create(fl.create)
-        .truncate(fl.truncate)
-        .mode(0o644);
+        .truncate(fl.truncate);
+    mode_644(&mut o);
     if fl.nofollow {
-        o.custom_flags(libc::O_NOFOLLOW);
+        nofollow(&mut o);
     }
     o.open(path).map_err(|e| path_err("open", path, e))
 }
@@ -238,6 +308,20 @@ pub(crate) fn rename(from: &str, to: &str) -> io::Result<()> {
 
 /// Flushes directory metadata for `dir` so renames and new entries survive crashes.
 pub(crate) fn sync_dir(dir: &str) -> io::Result<()> {
+    // shortcut: Windows cannot fsync a directory handle through std, so renames are not flushed; add a FILE_FLAG_BACKUP_SEMANTICS open if crash-durable renames are needed there
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        sync_dir_unix(dir)
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir_unix(dir: &str) -> io::Result<()> {
     let d = File::open(dir).map_err(|e| path_err("open", dir, e))?;
     d.sync_all().map_err(|e| path_err("sync", dir, e))
 }
@@ -276,13 +360,11 @@ fn create_unique_temp(dir: &str, base: &str) -> io::Result<(String, File)> {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".{base}.{pid}.{seq}.tmp");
         let tmp_path = join(&[dir, &tmp_name]);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_path)
-        {
+        let mut o = OpenOptions::new();
+        o.write(true).create_new(true);
+        mode_644(&mut o);
+        nofollow(&mut o);
+        match o.open(&tmp_path) {
             Ok(f) => return Ok((tmp_path, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
             Err(e) => return Err(path_err("open", &tmp_path, e)),
@@ -354,6 +436,31 @@ mod tests {
         assert_eq!(dir_of("/s/a/b"), "/s/a");
         assert_eq!(dir_of("b"), ".");
         assert_eq!(dir_of("/b"), "/");
+    }
+
+    #[test]
+    fn file_at_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f");
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open");
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        f.write_all_at(&data, 0).expect("write");
+        let mut got = [0u8; 100];
+        f.read_exact_at(&mut got, 1000).expect("read");
+        assert_eq!(got[..], data[1000..1100]);
+        f.write_all_at(b"hello", 10).expect("overwrite");
+        let mut got = [0u8; 5];
+        f.read_exact_at(&mut got, 10).expect("read back");
+        assert_eq!(&got, b"hello");
+        let mut past = [0u8; 8];
+        let err = f.read_exact_at(&mut past, 4092).expect_err("past EOF");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

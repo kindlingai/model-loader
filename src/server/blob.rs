@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use ::http::{Method, StatusCode};
@@ -16,7 +15,7 @@ use super::{
     HEADER_SEGMENT_TRUST, MAX_CLAIM_SEGMENTS, Server, blocking, valid_model, valid_rel_path,
     valid_revision, with_priority,
 };
-use crate::store::{FileManifest, Manifest, RevisionState, Store, parse_checks};
+use crate::store::{FileAt, FileManifest, Manifest, RevisionState, Store, parse_checks};
 
 /// How much of a file a blob response reads at once.
 const READ_SIZE: usize = 1 << 20;

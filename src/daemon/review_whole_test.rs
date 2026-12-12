@@ -1,6 +1,6 @@
 //! Port of `review_whole_test.go`.
 
-use std::os::unix::fs::FileExt;
+use crate::store::FileAt;
 
 use tokio_util::sync::CancellationToken;
 

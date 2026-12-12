@@ -1,7 +1,7 @@
 //! Disk accounting and eviction unit tests.
 
+use crate::store::FileAt;
 use std::fs;
-use std::os::unix::fs::FileExt;
 
 use super::testutil::{temp_dir, with_chunk};
 use super::*;

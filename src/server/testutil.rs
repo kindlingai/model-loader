@@ -2,9 +2,9 @@
 //! Go tests share, and a raw HTTP/1.1 client to see responses as they are
 //! on the wire.
 
+use crate::store::FileAt;
 use std::io::Cursor;
 use std::net::SocketAddr;
-use std::os::unix::fs::FileExt;
 use std::sync::{Arc, MutexGuard};
 
 use bytes::Bytes;

@@ -3,8 +3,8 @@
 //! `consumerRead`, `consumerComplete`, `consumerVerified`) are in
 //! `testutil`, as `small_test` uses them too.
 
+use crate::store::FileAt;
 use std::collections::BTreeMap;
-use std::os::unix::fs::FileExt;
 
 use tokio_util::sync::CancellationToken;
 

@@ -1,6 +1,6 @@
 //! Port of `small_test.go`.
 
-use std::os::unix::fs::FileExt;
+use crate::store::FileAt;
 
 use sha2::{Digest, Sha256};
 

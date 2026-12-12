@@ -3,7 +3,7 @@
 //! consumer asks for, so a node holds a range at close to its own size, not
 //! whole 64 MiB segments.
 
-use std::os::unix::fs::FileExt;
+use crate::store::FileAt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};

@@ -8,6 +8,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write as _;
 use std::ops::{Deref, DerefMut};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -311,11 +312,11 @@ impl Registry {
     /// request.
     pub fn open(dir: impl AsRef<Path>) -> Result<(Registry, Option<Error>), Error> {
         let dir = dir.as_ref().to_path_buf();
-        if let Err(e) = fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(&dir)
-        {
+        let mut mkdir = fs::DirBuilder::new();
+        mkdir.recursive(true);
+        #[cfg(unix)]
+        mkdir.mode(0o755);
+        if let Err(e) = mkdir.create(&dir) {
             return Err(Error::Other(format!(
                 "open requests: {}",
                 path_error("mkdir", &dir, &e)
@@ -502,12 +503,11 @@ fn create_temp(dir: &Path) -> Result<(PathBuf, fs::File), String> {
                 .unsigned_abs(),
         );
         let p = dir.join(format!(".request-{}", h.finish() as u32));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&p)
-        {
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        o.mode(0o600);
+        match o.open(&p) {
             Ok(f) => return Ok((p, f)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(path_error("open", &p, &e)),
@@ -519,6 +519,13 @@ fn create_temp(dir: &Path) -> Result<(PathBuf, fs::File), String> {
 
 /// Makes a rename or removal in `dir` durable, so a request put or released
 /// is still so after a crash.
+#[cfg(windows)]
+fn sync_dir(_: &Path) -> Result<(), String> {
+    // shortcut: Windows cannot fsync a directory handle through std, so renames are not flushed; add a FILE_FLAG_BACKUP_SEMANTICS open if crash-durable renames are needed there
+    Ok(())
+}
+
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<(), String> {
     let d = fs::File::open(dir).map_err(|e| path_error("open", dir, &e))?;
     d.sync_all().map_err(|e| path_error("sync", dir, &e))

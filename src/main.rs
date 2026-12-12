@@ -4,7 +4,7 @@
 mod cmd;
 
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,6 +103,10 @@ struct ServeArgs {
     /// Local content store directory.
     #[arg(long, value_name = "PATH", default_value = "/var/lib/model-loader")]
     store: String,
+
+    /// Read verified ranges from this read-only store before trying peers. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    seed_store: Vec<PathBuf>,
 
     /// Address to serve the LAN HTTP API on (`:port` or `host:port`).
     #[arg(long, value_name = "ADDR", default_value = ":7762")]
@@ -409,6 +413,8 @@ async fn serve(cfg: ValidatedServe, stop: Option<CancellationToken>) -> Result<(
         roles: roles.clone(),
         store: st.clone(),
         catalog: cat,
+        seed_stores: args.seed_store.clone(),
+        catalog_path: args.catalog.clone(),
         selection,
         sources,
         discoverer: disc.into_arc(),

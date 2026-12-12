@@ -15,6 +15,130 @@ fn bg() -> CancellationToken {
     CancellationToken::new()
 }
 
+#[tokio::test]
+async fn seed_only_lazy_manifest() {
+    let f = PullFleet::new(
+        &[("a.bin", b"read directly from disk")],
+        Some(all_selection()),
+    )
+    .await;
+    f.root.reconcile(&bg()).await.unwrap();
+    f.root_ts.close();
+    let st = f.store();
+    let mut c = f.peer_config(&st, all_selection());
+    c.discoverer = static_peers(&[]);
+    let absent = st.dir().join("absent");
+    c.seed_stores = vec![absent.clone(), f.root_st.dir().to_owned()];
+    let d = Daemon::new(c);
+    d.reconcile(&bg()).await.unwrap();
+    assert_eq!(d.status().models[0].state, STATE_READY);
+    assert_eq!(
+        std::fs::read(st.file_path("glm", "r1", "a.bin")).unwrap(),
+        b"read directly from disk"
+    );
+    assert!(!absent.exists());
+}
+
+#[tokio::test]
+async fn seed_holes_fall_back_and_catalog_reloads() {
+    let _c = chunk1();
+    let (_sd, seed) = temp_store();
+    let (_pd, peer) = temp_store();
+    let (_dd, dst) = temp_store();
+    let files: &[(&str, &[u8])] = &[("a.bin", b"0123456789abcdefghij")];
+    let m = seed_files(&seed, "glm", 10, files);
+    hold_only(&seed, &m, "a.bin", &[0]);
+    seed_files(&peer, "glm", 10, files);
+    seed_peer_model(&seed, "other", b"second");
+    let (ts, hits) = counting_peer(&peer).await;
+    let mut c = config(
+        "peer",
+        &["peer"],
+        &dst,
+        vec![],
+        all_selection(),
+        static_peers(&[&ts.addr]),
+    );
+    c.seed_stores = vec![seed.dir().to_owned()];
+    let path = dst.dir().join("catalog.toml");
+    c.catalog_path = path.to_str().unwrap().to_owned();
+    let d = Daemon::new(c);
+    let entry = |name: &str| {
+        format!(
+            "[[models]]\nname='{name}'\nrevision='r1'\n[models.source]\ntype='http'\nurl='https://example.com'\n"
+        )
+    };
+    std::fs::write(&path, entry("glm")).unwrap();
+    d.reconcile(&bg()).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(dst.file_path("glm", "r1", "a.bin")).unwrap(),
+        files[0].1
+    );
+    std::fs::write(&path, "[broken").unwrap();
+    assert!(d.reconcile(&bg()).await.is_err());
+    assert_eq!(d.status().models[0].state, STATE_READY);
+    std::fs::write(&path, entry("glm") + &entry("other")).unwrap();
+    d.reconcile(&bg()).await.unwrap();
+    assert_eq!(d.status().models.len(), 2);
+    assert!(d.status().models.iter().all(|m| m.state == STATE_READY));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn simultaneous_peers_trade_after_snapshot_expires() {
+    let (_rd, root) = temp_store();
+    let (_ad, a) = temp_store();
+    let (_bd, b) = temp_store();
+    let mut m = seed_files(
+        &root,
+        "glm",
+        0,
+        &[("a", b"A"), ("wait", b"barrier"), ("b", b"B")],
+    );
+    a.save_manifest(&m).unwrap();
+    m.files.reverse();
+    b.save_manifest(&m).unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let srv = store_server(&root, "root", &["root"]);
+    let (ts, hits) = counting_server(handler(move |req| {
+        let barrier = barrier.clone();
+        let srv = srv.clone();
+        Box::pin(async move {
+            if req.uri.path().ends_with("/wait") {
+                barrier.wait().await;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+            srv.serve_http(req).await
+        })
+    }))
+    .await;
+    let (sa, ha) = counting_peer(&a).await;
+    let (sb, hb) = counting_peer(&b).await;
+    let daemon = |id, st: &crate::store::Store, other: &str| {
+        Daemon::new(config(
+            id,
+            &["peer"],
+            st,
+            vec![unused_model("glm")],
+            all_selection(),
+            static_peers(&[&ts.addr, other]),
+        ))
+    };
+    let (da, db) = (daemon("a", &a, &sb.addr), daemon("b", &b, &sa.addr));
+    let cancel = bg();
+    let (ra, rb) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(da.reconcile(&cancel), db.reconcile(&cancel))
+    })
+    .await
+    .unwrap();
+    ra.unwrap();
+    rb.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 4);
+    assert_eq!(ha.load(Ordering::SeqCst), 1);
+    assert_eq!(hb.load(Ordering::SeqCst), 1);
+}
+
 /// The segments of one file are spread across three peers. A fourth node
 /// builds the whole file from them, fetching different segments from
 /// different peers at once, with no traffic to the root that also holds it.

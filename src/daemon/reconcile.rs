@@ -290,6 +290,8 @@ fn progress(w: &Want, m: &Manifest, need: &Need, rs: &RevisionState, state: &str
     ms
 }
 
+const SOURCES_TTL: Duration = Duration::from_secs(10);
+
 struct PassState {
     errs: Vec<Error>,
     last_progress: Instant,
@@ -376,7 +378,13 @@ impl Pass {
             let (begun, rediscover, mut s) = {
                 let mut st = lock(&self.st);
                 let begun = !st.started.insert(self.manifest.files[j.fi].path.clone());
-                let rediscover = !begun && st.stale && !self.pull;
+                let rediscover = !begun
+                    && !self.pull
+                    && (st.stale
+                        || st
+                            .srcs
+                            .as_ref()
+                            .is_some_and(|s| s.built_at.elapsed() >= SOURCES_TTL));
                 st.stale = st.stale && !rediscover;
                 (begun, rediscover, st.srcs.clone())
             };
@@ -446,6 +454,7 @@ impl Pass {
             } else {
                 let s = s.unwrap_or_default();
                 let opts = transfer::Options {
+                    start: crate::xxh64::sum64(d.node_id.as_bytes()) as usize,
                     need: Some(j.fneed.segments.clone()),
                     order: Some(s.order(fm)),
                     limit: Some(d.limit.clone()),

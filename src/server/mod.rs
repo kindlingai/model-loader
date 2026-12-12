@@ -4,6 +4,7 @@
 //! ([`new_local`]). See docs/protocol.md for the wire format.
 
 mod blob;
+pub(crate) use blob::claims;
 mod hf;
 pub mod http;
 mod local;

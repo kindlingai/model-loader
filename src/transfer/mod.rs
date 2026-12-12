@@ -14,6 +14,7 @@ mod finish;
 mod limit;
 mod peerclient;
 mod rate;
+mod seed;
 mod stats;
 mod usertimeout;
 mod whole;
@@ -46,6 +47,7 @@ pub use finish::{apply_checks, finish_file, pending_checks};
 pub use limit::Limiter;
 pub use peerclient::{PeerClient, escape_path};
 pub use rate::{Rate, limit_reader};
+pub(crate) use seed::SeedFetcher;
 pub use stats::{Stats, StatsSnapshot};
 pub use whole::Reorder;
 

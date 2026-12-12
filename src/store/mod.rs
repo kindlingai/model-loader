@@ -223,12 +223,24 @@ impl Store {
         for sub in ["manifests", "models", "state"] {
             osx::mkdir_all(&osx::join(&[&root, sub])).map_err(|e| osx::wrap("open store", e))?;
         }
-        Ok(Store {
+        Ok(Self::at(root))
+    }
+
+    pub(crate) fn seed(dir: &Path) -> Self {
+        Self::at(osx::clean(&dir.to_string_lossy()))
+    }
+
+    fn at(root: String) -> Self {
+        Store {
             root: root.into(),
             unsaved: Arc::default(),
             #[cfg(test)]
             fail_state_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
+        }
+    }
+
+    pub(crate) fn read_file(&self, m: &Manifest, path: &str) -> io::Result<File> {
+        osx::open_read(&self.checked_file_path(&m.model, &m.revision, path)?)
     }
 
     pub(crate) fn root(&self) -> &str {

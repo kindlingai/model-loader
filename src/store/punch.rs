@@ -82,10 +82,105 @@ pub(crate) fn punch_hole(f: &File, offset: i64, length: i64) -> io::Result<()> {
     }
 }
 
+/// Frees the disk blocks under `[offset, offset+length)` of `f` on NTFS: marks
+/// the file sparse, then zeroes the range, which deallocates whole clusters.
+/// The size is kept and the range reads as zeros; `f` must be open for writing.
+#[cfg(windows)]
+pub(crate) fn punch_hole(f: &File, offset: i64, length: i64) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA,
+    };
+    if offset < 0 || length <= 0 {
+        return Ok(());
+    }
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let h = f.as_raw_handle();
+    let zero = FILE_ZERO_DATA_INFORMATION {
+        FileOffset: offset,
+        BeyondFinalZero: end,
+    };
+    let mut returned = 0u32;
+    // SAFETY: `h` stays open across both calls; the sparse call takes no input
+    // buffer and the zero-data call reads one valid `FILE_ZERO_DATA_INFORMATION`.
+    unsafe {
+        if DeviceIoControl(
+            h,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        ) == 0
+            || DeviceIoControl(
+                h,
+                FSCTL_SET_ZERO_DATA,
+                (&raw const zero).cast(),
+                std::mem::size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Hole punching is unsupported on this platform.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn punch_hole(_f: &File, _offset: i64, _length: i64) -> io::Result<()> {
     Err(super::osx::other(
         "punching holes is not supported on this platform",
     ))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    use super::super::disk::allocated_path;
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    /// Punching the middle 4 MiB of an 8 MiB file keeps its size, reads back
+    /// zeros there, and returns at least 2 MiB of blocks.
+    #[test]
+    fn punch_middle_frees_blocks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("f");
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open");
+        f.write_all(&vec![0xAB; 8 * MIB]).expect("write");
+        f.sync_all().expect("sync");
+        let p = path.to_str().expect("utf8 path");
+        let before = allocated_path(p);
+        punch_hole(&f, (2 * MIB) as i64, (4 * MIB) as i64).expect("punch");
+        f.sync_all().expect("sync");
+        drop(f);
+        let got = fs::read(&path).expect("read");
+        assert_eq!(got.len(), 8 * MIB);
+        assert!(got[..2 * MIB].iter().all(|b| *b == 0xAB));
+        assert!(got[2 * MIB..6 * MIB].iter().all(|b| *b == 0));
+        assert!(got[6 * MIB..].iter().all(|b| *b == 0xAB));
+        let after = allocated_path(p);
+        assert!(
+            after <= before - (2 * MIB) as i64,
+            "allocated {before} bytes before punching 4 MiB, {after} after"
+        );
+    }
 }

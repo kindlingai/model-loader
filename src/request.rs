@@ -842,13 +842,16 @@ mod tests {
 
     #[test]
     fn put_rejects_bad_name_and_file_mode() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let (reg, _) = Registry::open(dir.path().join("requests")).expect("open");
         assert!(reg.put(req("../x", "glm", "r1")).unwrap_err().is_invalid());
         reg.put(req("ok", "glm", "r1")).expect("put");
-        let meta = std::fs::metadata(dir.path().join("requests/ok.json")).expect("stat");
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(dir.path().join("requests/ok.json")).expect("stat");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
         let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("requests"))
             .expect("readdir")
             .filter_map(|e| e.ok())

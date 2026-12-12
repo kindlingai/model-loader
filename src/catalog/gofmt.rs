@@ -53,6 +53,15 @@ pub fn path_error(op: &str, path: &std::path::Path, err: &std::io::Error) -> Str
     format!("{op} {}: {}", path.display(), os_error(err))
 }
 
+/// The OS text of "file not found" that tests expect: ENOENT on Unix,
+/// ERROR_FILE_NOT_FOUND on Windows.
+#[cfg(test)]
+pub(crate) const NOT_FOUND: &str = if cfg!(windows) {
+    "the system cannot find the file specified."
+} else {
+    "no such file or directory"
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,7 +79,7 @@ mod tests {
         let err = std::io::Error::from_raw_os_error(libc::ENOENT);
         assert_eq!(
             path_error("open", std::path::Path::new("/x"), &err),
-            "open /x: no such file or directory"
+            format!("open /x: {NOT_FOUND}")
         );
     }
 }

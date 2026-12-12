@@ -321,10 +321,7 @@ fn load_missing_file_is_not_found() {
     assert!(err.is_not_found(), "expected NotFound, got {err:?}");
     assert_eq!(
         err.0,
-        format!(
-            "load catalog: open {}: no such file or directory",
-            p.display()
-        )
+        format!("load catalog: open {}: {}", p.display(), gofmt::NOT_FOUND)
     );
     let sel_err = load_selection(&p).unwrap_err();
     assert!(sel_err.is_not_found(), "expected NotFound, got {sel_err:?}");

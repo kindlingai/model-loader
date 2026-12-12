@@ -770,6 +770,6 @@ fn static_peers(list: &str) -> Result<Static, String> {
 #[path = "cmd/main_test.rs"]
 mod main_test;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "cmd/local_test.rs"]
 mod local_test;

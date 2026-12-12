@@ -19,6 +19,8 @@ pub(crate) use std::os::unix::fs::FileExt as FileAt;
 #[cfg(windows)]
 pub(crate) trait FileAt {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+    // Only the tests read exactly; production reads loop over `read_at`.
+    #[cfg(test)]
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
 }
@@ -29,6 +31,7 @@ impl FileAt for File {
         self.seek_read(buf, offset)
     }
 
+    #[cfg(test)]
     fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
         while !buf.is_empty() {
             match self.seek_read(buf, offset) {

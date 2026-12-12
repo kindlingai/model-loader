@@ -79,6 +79,7 @@ jobs:
       commit: ${{ steps.resolve.outputs.commit }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       update_latest: ${{ steps.resolve.outputs.update_latest }}
+      windows: ${{ steps.resolve.outputs.windows }}
     steps:
       - id: resolve
         env:
@@ -94,6 +95,13 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
             | jq -e --arg ref "refs/tags/$TAG" 'type == "object" and .ref == $ref' >/dev/null
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          # Backfills must use the platforms supported by the tagged source.
+          windows=true
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/.github/workflows/release.yml?ref=$commit" > tagged-release.yml
+            grep -q '^  build-windows:' tagged-release.yml || windows=false
+          fi
           version="${TAG#v}"
           prerelease=false
           [[ "$version" == *-* ]] && prerelease=true
@@ -123,6 +131,7 @@ jobs:
             echo "commit=$commit"
             echo "prerelease=$prerelease"
             echo "update_latest=$update_latest"
+            echo "windows=$windows"
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -307,6 +316,7 @@ jobs:
 
   build-windows:
     needs: [setup, test]
+    if: needs.setup.outputs.windows == 'true'
     name: build / windows-amd64
     runs-on: windows-latest
     timeout-minutes: 40
@@ -361,6 +371,11 @@ jobs:
 
   release:
     needs: [setup, build, build-macos, build-windows]
+    if: >-
+      !cancelled() && needs.setup.result == 'success' &&
+      needs.build.result == 'success' && needs.build-macos.result == 'success' &&
+      (needs.build-windows.result == 'success' ||
+      (needs.setup.outputs.windows == 'false' && needs.build-windows.result == 'skipped'))
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     concurrency:
@@ -409,7 +424,9 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           find build -type f -name '*.tar.gz' -exec cp {} dist/ \;
-          for target in linux_amd64 linux_arm64 darwin_arm64 windows_amd64; do
+          targets=(linux_amd64 linux_arm64 darwin_arm64)
+          if [ "${{ needs.setup.outputs.windows }}" = true ]; then targets+=(windows_amd64); fi
+          for target in "${targets[@]}"; do
             test -f "dist/model-loader_${VERSION}_${target}.tar.gz"
           done
           (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
@@ -442,7 +459,9 @@ jobs:
             echo "### Artifacts"
             echo
             echo "- Container image (\`linux/amd64\`, \`linux/arm64\`): \`$IMAGE:$VERSION@$DIGEST\`"
-            echo "- Tarballs: \`model-loader_${VERSION}_linux_amd64.tar.gz\`, \`model-loader_${VERSION}_linux_arm64.tar.gz\`, \`model-loader_${VERSION}_darwin_arm64.tar.gz\`, \`model-loader_${VERSION}_windows_amd64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
+            printf '%s' '- Tarballs: '
+            for file in dist/*.tar.gz; do printf "\`%s\`, " "${file##*/}"; done
+            echo "\`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
               echo
               echo "### Verification"

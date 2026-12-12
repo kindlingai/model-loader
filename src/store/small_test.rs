@@ -253,6 +253,14 @@ fn save_state_soon() {
 // the state is closed (its revision removed) first.
 #[test]
 fn save_state_soon_flush_and_close() {
+    // Each queued save holds a revision reference until the flusher finishes.
+    let wait_for_flusher = |rs: &Arc<RevisionState>| {
+        let deadline = Instant::now() + STATE_SAVE_EVERY + Duration::from_secs(5);
+        while Arc::strong_count(rs) > 1 {
+            assert!(Instant::now() < deadline, "deferred save did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     let _c = with_chunk(1);
     let dir = temp_dir();
     let s = Store::open(dir.path()).unwrap();
@@ -262,7 +270,7 @@ fn save_state_soon_flush_and_close() {
     s.save_state_soon(&rs).unwrap();
     rs.mark_segment(&fm, 1, "", TRUST_MANIFEST);
     s.save_state_soon(&rs).unwrap(); // put off
-    std::thread::sleep(STATE_SAVE_EVERY + Duration::from_millis(300));
+    wait_for_flusher(&rs);
     let got = s.load_state(&m).unwrap();
     assert!(
         got.file_state(&fm).segments_done[1],
@@ -270,12 +278,12 @@ fn save_state_soon_flush_and_close() {
     );
 
     rs.mark_segment(&fm, 2, "", TRUST_MANIFEST);
-    s.save_state_soon(&rs).unwrap(); // saved now: the last was over a second ago
+    s.save_state_soon(&rs).unwrap();
     rs.mark_segment(&fm, 0, "", TRUST_MANIFEST);
     s.save_state_soon(&rs).unwrap(); // put off
     rs.close();
     s.remove_revision("m", "r1", &["a"]).unwrap();
-    std::thread::sleep(STATE_SAVE_EVERY + Duration::from_millis(300));
+    wait_for_flusher(&rs);
     assert!(
         fs::metadata(dir.path().join("state/m/r1.json"))
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound),

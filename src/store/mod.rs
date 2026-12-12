@@ -52,7 +52,6 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -62,6 +61,7 @@ use tokio_util::sync::CancellationToken;
 
 use json::RevisionStateJson;
 use manifest::{hash_buf, marshal_json_atomic, unmarshal_json_file, write_json_atomic};
+pub(crate) use osx::FileAt;
 use osx::{Flags, lock};
 use state::SaveCtl;
 

@@ -4,9 +4,9 @@
 
 #![allow(dead_code)] // TODO(tests): helpers land with the tests that use them
 
+use crate::store::FileAt;
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -1,7 +1,6 @@
 //! Run I/O, whole-file verification, and consumer range checksums.
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -15,8 +14,8 @@ use super::{Ctx, Error, ErrorKind, blocking, lock};
 use crate::catalog::gofmt::{os_error, path_error};
 use crate::source::Body;
 use crate::store::{
-    ERR_CHECK_FAILED, FileManifest, FileState, RangeCheck, RevisionState, Store, TRUST_MANIFEST,
-    TRUST_REQUESTER, check_range, verify_whole_file_from,
+    ERR_CHECK_FAILED, FileAt, FileManifest, FileState, RangeCheck, RevisionState, Store,
+    TRUST_MANIFEST, TRUST_REQUESTER, check_range, verify_whole_file_from,
 };
 use crate::xxh64;
 

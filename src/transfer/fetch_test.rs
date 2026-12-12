@@ -1,6 +1,6 @@
 //! Port of `fetch_test.go`.
 
-use std::os::unix::fs::FileExt;
+use crate::store::FileAt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;

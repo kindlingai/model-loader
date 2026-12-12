@@ -1,6 +1,6 @@
 //! Port of `disk_test.go`.
 
-use std::os::unix::fs::FileExt;
+use crate::store::FileAt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 

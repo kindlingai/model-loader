@@ -3,7 +3,7 @@
 //! tests use `fake_peer`, a stand-in that answers /status, /manifest and
 //! /blob from a store as the server does.
 
-use std::os::unix::fs::FileExt;
+use crate::store::FileAt;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::AsyncReadExt;

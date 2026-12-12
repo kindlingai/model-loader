@@ -211,7 +211,7 @@ fn parse_serve_defaults() {
     assert_eq!((a.k8s_port, a.mentat_port), (7762, 7762));
     assert_eq!(a.reconcile_interval, Duration::from_secs(30));
     assert_eq!((a.max_concurrent_transfers, a.pull_workers), (2, 4));
-    assert_eq!(a.local_listen, "unix:model-loader.sock");
+    assert_eq!(a.local_listen, DEFAULT_LOCAL_LISTEN);
     assert_eq!(a.dedup, DedupMode::Off);
     assert!(!a.origin_http2 && !a.verify_on_start);
 }

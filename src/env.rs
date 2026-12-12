@@ -27,13 +27,21 @@ pub fn local_token() -> String {
     trimmed_var(LOCAL_TOKEN_ENV).unwrap_or_default()
 }
 
+/// The Windows machine name from `COMPUTERNAME`.
+#[cfg(windows)]
+pub fn computer_name() -> Option<String> {
+    trimmed_var("COMPUTERNAME")
+}
+
 /// Resolves the Hugging Face token from `HF_TOKEN`, falling back to
 /// `$HF_HOME/token` and then `~/.cache/huggingface/token`. Returns an empty
 /// string when no token is configured.
 pub fn hf_token() -> String {
     let env_token = trimmed_var("HF_TOKEN");
     let hf_home = std::env::var_os("HF_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     hf_token_from(env_token.as_deref(), hf_home.as_deref(), home.as_deref())
 }
 

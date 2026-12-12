@@ -6,7 +6,7 @@
 # native runner, and publishes:
 #   - ghcr.io/kindlingai/model-loader:<version> and :v<version> for linux/amd64
 #     and linux/arm64, plus :latest for the newest non-prerelease version
-#   - linux amd64/arm64 and darwin arm64 tarballs, SHA256SUMS, and
+#   - linux amd64/arm64, darwin arm64 and windows amd64 tarballs, SHA256SUMS, and
 #     build-provenance attestations attached to the GitHub Release
 name: release
 
@@ -305,8 +305,62 @@ jobs:
           path: dist/
           retention-days: 1
 
+  build-windows:
+    needs: [setup, test]
+    name: build / windows-amd64
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    concurrency:
+      group: release-build-windows-amd64
+      cancel-in-progress: false
+    env:
+      # Static CRT: a fresh Windows machine has no VC++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.commit }}
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustc --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Build binary (windows-amd64)
+        env:
+          MODEL_LOADER_VERSION: ${{ needs.setup.outputs.version }}
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin model-loader
+      - name: Verify binary and pack tarball
+        env:
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin="./target/x86_64-pc-windows-msvc/release/model-loader.exe"
+          got=$("$bin" --version)
+          echo "windows_amd64 binary: $got"
+          [ "$got" = "model-loader $VERSION" ]
+          name="model-loader_${VERSION}_windows_amd64"
+          mkdir -p "build/$name" dist
+          cp "$bin" "build/$name/model-loader.exe"
+          cp README.md LICENSE "build/$name/"
+          tar -C build -czf "dist/$name.tar.gz" "$name"
+          tar -tzf "dist/$name.tar.gz"
+          ls -l dist
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-windows-amd64
+          if-no-files-found: error
+          path: dist/
+          retention-days: 1
+
   release:
-    needs: [setup, build, build-macos]
+    needs: [setup, build, build-macos, build-windows]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     concurrency:
@@ -355,7 +409,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           find build -type f -name '*.tar.gz' -exec cp {} dist/ \;
-          for target in linux_amd64 linux_arm64 darwin_arm64; do
+          for target in linux_amd64 linux_arm64 darwin_arm64 windows_amd64; do
             test -f "dist/model-loader_${VERSION}_${target}.tar.gz"
           done
           (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
@@ -388,7 +442,7 @@ jobs:
             echo "### Artifacts"
             echo
             echo "- Container image (\`linux/amd64\`, \`linux/arm64\`): \`$IMAGE:$VERSION@$DIGEST\`"
-            echo "- Tarballs: \`model-loader_${VERSION}_linux_amd64.tar.gz\`, \`model-loader_${VERSION}_linux_arm64.tar.gz\`, \`model-loader_${VERSION}_darwin_arm64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
+            echo "- Tarballs: \`model-loader_${VERSION}_linux_amd64.tar.gz\`, \`model-loader_${VERSION}_linux_arm64.tar.gz\`, \`model-loader_${VERSION}_darwin_arm64.tar.gz\`, \`model-loader_${VERSION}_windows_amd64.tar.gz\`, \`SHA256SUMS\` (commit \`$COMMIT\`)"
             if [ "$PUBLIC" = true ]; then
               echo
               echo "### Verification"

@@ -4,6 +4,7 @@
 //! as its manifest needs them: carried over from the twin's manifest or
 //! side file, or hashed when the segment sizes differ.
 
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -97,10 +98,14 @@ async fn dedup_root_copies_twin() {
             errs.push(format!("b's {p}: {:?}, content right: false", got.err()));
         }
     }
-    let a = std::fs::metadata(st.file_path("a", "r1", "w.bin")).expect("stat a");
-    let b = std::fs::metadata(st.file_path("b", "r1", "w.bin")).expect("stat b");
-    if a.dev() == b.dev() && a.ino() == b.ino() {
-        errs.push("b's w.bin is a's file: evicting one would punch holes in both".into());
+    // shortcut: no inode identity on Windows through std, so the hard-link check is Unix-only; use file_index when it is stable
+    #[cfg(unix)]
+    {
+        let a = std::fs::metadata(st.file_path("a", "r1", "w.bin")).expect("stat a");
+        let b = std::fs::metadata(st.file_path("b", "r1", "w.bin")).expect("stat b");
+        if a.dev() == b.dev() && a.ino() == b.ino() {
+            errs.push("b's w.bin is a's file: evicting one would punch holes in both".into());
+        }
     }
 
     let sums = |model: &str, path: &str| -> Vec<String> {

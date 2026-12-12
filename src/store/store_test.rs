@@ -4,6 +4,7 @@ use crate::store::FileAt;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use super::testutil::{temp_dir, with_chunk};
@@ -203,8 +204,15 @@ fn ensure_file_truncates_to_size() {
     let f = s.ensure_file("m", "r1", &fm).unwrap();
     assert_eq!(f.metadata().unwrap().len(), 4096);
 
-    // Compare against a reference dir/file created with the same modes under the
-    // current process umask, without mutating process-global umask.
+    #[cfg(unix)]
+    check_created_modes(&s, &dir, &f);
+}
+
+/// Compares the modes of the store's directories and files against a
+/// reference dir/file created with the same modes under the current process
+/// umask, without mutating process-global umask.
+#[cfg(unix)]
+fn check_created_modes(s: &Store, dir: &tempfile::TempDir, f: &fs::File) {
     let ref_dir = dir.path().join("ref_dir");
     fs::DirBuilder::new().mode(0o755).create(&ref_dir).unwrap();
     let want_dir_mode = fs::metadata(&ref_dir).unwrap().permissions().mode() & 0o777;
@@ -226,6 +234,7 @@ fn ensure_file_truncates_to_size() {
     assert_eq!(mode & 0o777, want_file_mode);
 }
 
+#[cfg(unix)]
 #[test]
 fn ensure_file_rejects_symlink() {
     let _c = with_chunk(1);
@@ -507,6 +516,7 @@ fn seed_held(
 
 // A file that cannot be opened must not stop Reverify from saving what it
 // found bad in the files before it.
+#[cfg(unix)]
 #[test]
 fn reverify_saves_before_later_failure() {
     let _c = with_chunk(1);
@@ -576,6 +586,7 @@ fn reverify_file_size_changed() {
 
 // Reverify does not follow a symlink out of the store, so it neither reads
 // nor truncates what it points to.
+#[cfg(unix)]
 #[test]
 fn reverify_ignores_symlink() {
     let _c = with_chunk(1);
@@ -620,6 +631,7 @@ fn segment_bounds_no_overflow() {
 
 // A failed state save is remembered until a save succeeds, and leaves no
 // state file behind.
+#[cfg(unix)]
 #[test]
 fn state_saved() {
     let _c = with_chunk(1);

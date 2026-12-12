@@ -347,6 +347,9 @@ pub(super) fn seed_files(
     for fm in &m.files {
         let f = st.ensure_file(name, "r1", fm).expect("ensure file");
         f.write_all_at(&by_path[&fm.path], 0).expect("write");
+        // Like a completed transfer, flush sparse writes before measuring allocation.
+        #[cfg(windows)]
+        f.sync_all().expect("sync seeded file");
         let mut fs = rs.file_state(fm);
         fs.segments_done.iter_mut().for_each(|d| *d = true);
         fs.complete = true;

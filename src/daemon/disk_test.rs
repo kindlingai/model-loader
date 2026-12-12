@@ -600,6 +600,8 @@ async fn budget_shared_reservation() {
     };
     let hf = f.st.ensure_file("x", "r1", &half).expect("ensure file");
     hf.write_all_at(&pattern(5 * SEGU, b'h'), 0).expect("write");
+    #[cfg(windows)]
+    hf.sync_all().expect("sync partial file");
     drop(hf);
     let r2 = d
         .make_room(&ctx(), vec![need("same", 10 * SEG)])

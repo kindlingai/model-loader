@@ -78,7 +78,8 @@ and publishes:
   and linux/arm64 (plus `:latest` for the newest non-prerelease version). The
   static musl binary is at `/usr/local/bin/model-loader`.
 - GitHub Release assets (`model-loader_<version>_linux_{amd64,arm64}.tar.gz`,
-  `model-loader_<version>_darwin_arm64.tar.gz`, and `SHA256SUMS`) with GitHub
+  `model-loader_<version>_darwin_arm64.tar.gz`,
+  `model-loader_<version>_windows_amd64.tar.gz`, and `SHA256SUMS`) with GitHub
   build-provenance attestations for the tarballs, `SHA256SUMS`, and container
   image:
 

@@ -1,0 +1,2 @@
+# The store interop tests compare these files byte for byte with Go output.
+/src/store/testdata/go-store/** -text

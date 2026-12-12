@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.2](https://github.com/kindlingai/model-loader/compare/v0.2.1...v0.2.2) (2026-12-12)
+
+
+### Features
+
+* **windows:** allocated size, filesystem size and hole punching on NTFS ([#79](https://github.com/kindlingai/model-loader/issues/79)) ([f4f5666](https://github.com/kindlingai/model-loader/commit/f4f56667f615d3da960c59a3fffb6379d21dbb4f))
+* **windows:** gate the unix-socket local API ([#75](https://github.com/kindlingai/model-loader/issues/75)) ([dce3bf2](https://github.com/kindlingai/model-loader/commit/dce3bf2f05fd44c4c96030a7f1c5f3eb792102c2))
+* **windows:** gate unix socket options in the TCP listeners ([#76](https://github.com/kindlingai/model-loader/issues/76)) ([c997c8a](https://github.com/kindlingai/model-loader/commit/c997c8af1aafa92386915256c2f5294c899b7a73))
+* **windows:** positional file I/O shim and mode gates in the store ([#77](https://github.com/kindlingai/model-loader/issues/77)) ([fb0abf2](https://github.com/kindlingai/model-loader/commit/fb0abf2b0909b82f4e7be1b076b74ebd45040e83))
+* **windows:** process entry and windows-sys dependency ([#74](https://github.com/kindlingai/model-loader/issues/74)) ([6060c34](https://github.com/kindlingai/model-loader/commit/6060c34a423349dc544987e9ba7f5d39ca031e11))
+
+
+### Bug Fixes
+
+* **windows:** FileAt::read_exact_at is test-only on Windows ([#80](https://github.com/kindlingai/model-loader/issues/80)) ([e39bf7f](https://github.com/kindlingai/model-loader/commit/e39bf7fce09503c499d6035a94520e2d26dc7b96))
+* **windows:** mark store files sparse so the disk budget counts only fetched bytes ([#82](https://github.com/kindlingai/model-loader/issues/82)) ([246abf0](https://github.com/kindlingai/model-loader/commit/246abf0bf1e1421548819971036054c703879206))
+
 ## [0.2.1](https://github.com/kindlingai/model-loader/compare/v0.2.0...v0.2.1) (2026-12-10)
 
 

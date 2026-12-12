@@ -180,7 +180,7 @@ fn revisions_and_allocated_errors() {
         err.to_string().starts_with("list revisions: lstat ")
             && err
                 .to_string()
-                .ends_with("state: no such file or directory"),
+                .ends_with(&format!("state: {}", crate::catalog::gofmt::NOT_FOUND)),
         "{err}"
     );
     assert!(st.block_size() > 0);

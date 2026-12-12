@@ -466,7 +466,10 @@ mod tests {
     #[test]
     fn error_formatting() {
         let e = path_err("open", "/x", io::Error::from_raw_os_error(libc::ENOENT));
-        assert_eq!(e.to_string(), "open /x: no such file or directory");
+        assert_eq!(
+            e.to_string(),
+            format!("open /x: {}", crate::catalog::gofmt::NOT_FOUND)
+        );
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert_eq!(quote("a\"b\n\u{1}"), r#""a\"b\n\x01""#);
         let joined = join_errors(vec![other("a"), other("b")]).unwrap_err();

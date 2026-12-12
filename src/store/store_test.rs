@@ -130,7 +130,7 @@ fn store_manifest_round_trip() {
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
     assert!(
         err.to_string()
-            .ends_with("r2.json: no such file or directory"),
+            .ends_with(&format!("r2.json: {}", crate::catalog::gofmt::NOT_FOUND)),
         "{err}"
     );
 }

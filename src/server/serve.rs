@@ -20,6 +20,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 /// Maximum simultaneous HTTP connections accepted by one listener.
 const MAX_CONNS: usize = 1024;
 
+#[cfg(unix)]
 fn setsockopt_int(fd: libc::c_int, level: libc::c_int, opt: libc::c_int, val: libc::c_int) {
     // SAFETY: `fd` is an open socket owned by the caller and `val` is a valid `c_int`.
     unsafe {
@@ -31,8 +32,14 @@ fn setsockopt_int(fd: libc::c_int, level: libc::c_int, opt: libc::c_int, val: li
 /// Configures TCP keepalive (and `TCP_USER_TIMEOUT` on Linux) on accepted
 /// connections so dead peers time out instead of pinning server tasks.
 fn configure_tcp(stream: &TcpStream) {
-    use std::os::fd::AsRawFd;
     let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    configure_keepalive(stream);
+}
+
+#[cfg(unix)]
+fn configure_keepalive(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
     let fd = stream.as_raw_fd();
     setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
     #[cfg(target_os = "linux")]
@@ -152,8 +159,12 @@ where
 }
 
 fn temporary(e: &io::Error) -> bool {
-    matches!(
+    #[cfg(unix)]
+    if matches!(
         e.raw_os_error(),
         Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::ECONNABORTED)
-    ) || e.kind() == io::ErrorKind::ConnectionAborted
+    ) {
+        return true;
+    }
+    e.kind() == io::ErrorKind::ConnectionAborted
 }

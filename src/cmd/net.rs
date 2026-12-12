@@ -1,7 +1,10 @@
 //! TCP address parsing/binding and duration parsing for CLI flags.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
@@ -107,6 +110,7 @@ pub async fn listen_tcp(addr: &str) -> Result<TcpListener, String> {
     };
     let bound = match ip {
         Some(ip) => bind(SocketAddr::new(ip, port), false),
+        #[cfg(unix)]
         None => match bind(
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
             true,
@@ -124,17 +128,27 @@ pub async fn listen_tcp(addr: &str) -> Result<TcpListener, String> {
             }
             r => r,
         },
+        // shortcut: IPv4-only wildcard on Windows; add socket2 set_only_v6(false) when IPv6 LAN peers are needed
+        #[cfg(windows)]
+        None => bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+            false,
+        ),
     };
     bound.map_err(|(op, e)| format!("listen tcp {label}: {op}: {}", errno_text(&e)))
 }
 
+#[cfg_attr(windows, allow(unused_variables))]
 fn bind(sa: SocketAddr, dual_stack: bool) -> Result<TcpListener, (&'static str, io::Error)> {
     let sock = match sa {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
     }
     .map_err(|e| ("socket", e))?;
+    // On Windows SO_REUSEADDR lets another process bind the same port, so it stays off.
+    #[cfg(unix)]
     sock.set_reuseaddr(true).map_err(|e| ("setsockopt", e))?;
+    #[cfg(unix)]
     if dual_stack {
         let off: libc::c_int = 0;
         // SAFETY: valid socket fd and c_int option buffer.

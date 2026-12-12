@@ -600,6 +600,9 @@ impl Store {
             return Err(osx::other(format!("{path}: not a regular file")));
         }
         if (md.len() as i64) < fm.size {
+            // A sparse file costs only the bytes fetched, which the disk budget counts.
+            #[cfg(windows)]
+            punch::set_sparse(&f).map_err(|e| osx::path_err("sparse", &path, e))?;
             f.set_len(fm.size as u64)
                 .map_err(|e| osx::path_err("truncate", &path, e))?;
         }

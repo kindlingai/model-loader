@@ -1,5 +1,6 @@
 //! CLI parsing, discoverer construction, and end-to-end `serve` lifecycle tests.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -504,12 +505,10 @@ fn free_port() -> u16 {
     ln.local_addr().expect("addr").port()
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn serve_until_stopped() {
-    let dir = tempfile::Builder::new()
-        .prefix("ml")
-        .tempdir_in("/tmp")
-        .expect("tempdir");
+    let dir = tempfile::tempdir().expect("tempdir");
     let catalog = write_catalog(dir.path());
     let store = dir.path().join("st").to_string_lossy().into_owned();
     let sel = dir.path().join("nosel.toml").to_string_lossy().into_owned();
@@ -595,12 +594,67 @@ async fn serve_until_stopped() {
     );
 }
 
+/// The local API over loopback TCP with a bearer token: the transport Windows uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_local_tcp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let catalog = write_catalog(dir.path());
+    let store = dir.path().join("st").to_string_lossy().into_owned();
+    let (port, local_port) = (free_port(), free_port());
+    let (listen, local) = (
+        format!("127.0.0.1:{port}"),
+        format!("127.0.0.1:{local_port}"),
+    );
+    let cfg = parse_serve_with_token(
+        &[
+            "model-loader",
+            "serve",
+            "--mode",
+            "peer",
+            "--catalog",
+            &catalog,
+            "--store",
+            &store,
+            "--listen",
+            &listen,
+            "--node-id",
+            "n1",
+            "--local-listen",
+            &local,
+        ],
+        "secret",
+    )
+    .expect("parse");
+    let stop = CancellationToken::new();
+    let running = tokio::spawn(serve(cfg, Some(stop.clone())));
+
+    let mut up = Err(String::new());
+    for _ in 0..200 {
+        up = check_local_with_token(&local, &store, "secret").await;
+        if up.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    up.expect("local API never answered");
+    assert!(
+        check_local_with_token(&local, &store, "wrong")
+            .await
+            .is_err(),
+        "a wrong token was accepted"
+    );
+
+    stop.cancel();
+    let r = tokio::time::timeout(Duration::from_secs(15), running)
+        .await
+        .expect("serve did not stop")
+        .expect("join");
+    assert_eq!(r, Ok(()));
+}
+
 #[tokio::test]
 async fn serve_errors() {
-    let dir = tempfile::Builder::new()
-        .prefix("ml")
-        .tempdir_in("/tmp")
-        .expect("tempdir");
+    let dir = tempfile::tempdir().expect("tempdir");
     let catalog = write_catalog(dir.path());
     let store = dir.path().join("st").to_string_lossy().into_owned();
     let run_with = |extra: &[&str]| {
@@ -625,13 +679,16 @@ async fn serve_errors() {
     };
 
     std::fs::create_dir_all(&store).expect("mkdir");
-    std::fs::write(format!("{store}/notsock"), "keep").expect("write");
-    assert_eq!(
-        run_with(&["--local-listen", "unix:notsock"]).await,
-        Err(format!(
-            "local api: {store}/notsock exists and is not a socket"
-        ))
-    );
+    #[cfg(unix)]
+    {
+        std::fs::write(format!("{store}/notsock"), "keep").expect("write");
+        assert_eq!(
+            run_with(&["--local-listen", "unix:notsock"]).await,
+            Err(format!(
+                "local api: {store}/notsock exists and is not a socket"
+            ))
+        );
+    }
     assert_eq!(
         run_with(&["--listen", "127.0.0.1:99999"]).await,
         Err("http server: listen tcp: address 99999: invalid port".to_string())

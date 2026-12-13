@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::disk::SpaceNeed;
 use super::testutil::*;
-use super::{Daemon, lock};
+use super::{Config, Daemon, lock};
 use crate::catalog::{FileRanges, Model, Pieces, Selection};
 use crate::discovery::{self, Discoverer, Peer};
 use crate::request::{self, Request};
@@ -80,6 +80,10 @@ impl DiskFleet {
 
     /// Go's `f.node`.
     fn node(&self, budget: i64, sel: Selection) -> Arc<Daemon> {
+        self.node_with(sel, |c| c.disk_budget = budget)
+    }
+
+    fn node_with(&self, sel: Selection, set: impl FnOnce(&mut Config)) -> Arc<Daemon> {
         let dir = temp_dir();
         let (reqs, _) = request::Registry::open(dir.path()).expect("open requests");
         lock(&self.dirs).push(dir);
@@ -92,8 +96,18 @@ impl DiskFleet {
             static_peers(&[self.peer.addr(), self.nas.addr()]),
         );
         c.requests = Some(reqs);
-        c.disk_budget = budget;
+        set(&mut c);
         Daemon::new(c)
+    }
+
+    /// A node with a free-space floor on a filesystem of `total` bytes that
+    /// holds only this store: free space is `total` less what the store has
+    /// allocated.
+    fn node_free(&self, min_free: i64, total: i64, sel: Selection) -> Arc<Daemon> {
+        let d = self.node_with(sel, |c| c.min_free = min_free);
+        let st = self.st.clone();
+        *lock(&d.avail) = Some(Arc::new(move || total - st.allocated().expect("allocated")));
+        d
     }
 
     /// Go's `f.held`: which segments of path in model this node holds, as
@@ -754,4 +768,101 @@ async fn make_room_rejected_merge_does_not_leak_segment_refcount() {
     drop(room1);
     let (_, need_after_drop) = d.measure_locked().expect("measure");
     assert_eq!(need_after_drop, 0);
+}
+
+/// With a free-space floor, a fetch evicts what the fleet keeps until the
+/// filesystem's free space less the fetch stays at the floor, and keeps the
+/// only copies. `/status` reports the floor and the bytes evicted so far.
+#[tokio::test(flavor = "multi_thread")]
+async fn min_free_evicts_only_what_the_fleet_keeps() {
+    let _c = chunk1();
+    let f = DiskFleet::new("spark-a").await;
+    // 2 segments free to begin with; fetching 10 must leave 2.
+    let d = f.node_free(2 * SEG, 22 * SEG, wanted(&["new"]));
+    d.reconcile(&bg()).await.expect("Reconcile");
+    assert_eq!(f.held("new", "b.bin"), ALL10, "new model not fetched");
+    assert_eq!(f.held("old", "a1.bin"), NONE10, "a1.bin: want evicted");
+    assert_eq!(
+        f.held("old", "a2.bin"),
+        ALL10,
+        "a2.bin: the only copy, want kept"
+    );
+    for _ in 0..2 {
+        d.disk_pass(&ctx()).await;
+        let ds = d.status().disk;
+        assert!(
+            ds.as_ref().is_some_and(|ds| ds.min_free_bytes == 2 * SEG
+                && ds.evicted_bytes == 10 * SEG
+                && ds.budget_bytes == 0),
+            "status disk = {ds:?}, want floor {} and {} evicted, kept across ticks",
+            2 * SEG,
+            10 * SEG
+        );
+    }
+}
+
+/// A floor that only the sole copy of a segment could meet is not met: the
+/// fetch fails and nothing is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn min_free_never_evicts_sole_copy() {
+    let _c = chunk1();
+    let f = DiskFleet::new("spark-a").await;
+    let d = f.node_free(12 * SEG, 22 * SEG, wanted(&["new"]));
+    let _ = d.reconcile(&bg()).await;
+    let ms = d.status().models;
+    assert!(
+        ms.iter().any(|m| m.error.contains("min free")),
+        "status = {ms:?}, want a min free error"
+    );
+    assert_eq!(
+        f.held("old", "a2.bin"),
+        ALL10,
+        "a2.bin, the only copy, evicted"
+    );
+    assert_eq!(
+        f.held("new", "b.bin").matches('1').count(),
+        0,
+        "fetched over the floor"
+    );
+}
+
+/// Admission is exact at the floor, counts reservations of fetches in
+/// flight, and frees them when they end. The node's ID is lowest, so nothing
+/// of it may be evicted.
+#[tokio::test(flavor = "multi_thread")]
+async fn min_free_admission_edges() {
+    let _c = chunk1();
+    let f = DiskFleet::new("spark-z").await;
+    // 5 segments free; the floor is 2.
+    let d = f.node_free(2 * SEG, 25 * SEG, Selection::default());
+    let first = d
+        .make_room(&ctx(), vec![need("a", 3 * SEG)])
+        .await
+        .expect("3 of 5 free leaves exactly the floor");
+    assert!(
+        d.make_room(&ctx(), vec![need("b", SEG)]).await.is_err(),
+        "a second fetch went under the floor with the first in flight"
+    );
+    drop(first);
+    let r = d.make_room(&ctx(), vec![need("c", 3 * SEG + 1)]).await;
+    assert!(r.is_err(), "one byte under the floor was admitted");
+    let r = d.make_room(&ctx(), vec![need("d", 3 * SEG)]).await;
+    assert!(r.is_ok(), "released room was not available again");
+    assert_eq!(f.held("old", "a1.bin"), ALL10, "a1.bin evicted");
+    assert_eq!(f.held("old", "a2.bin"), ALL10, "a2.bin evicted");
+}
+
+/// A fetch that joins a reservation already let in is not checked again, so
+/// concurrent fetches of one chunk cannot fail each other against the floor.
+#[tokio::test(flavor = "multi_thread")]
+async fn min_free_joined_reservation_not_double_counted() {
+    let _c = chunk1();
+    let f = DiskFleet::new("spark-z").await;
+    let d = f.node_free(2 * SEG, 25 * SEG, Selection::default());
+    let _a = d
+        .make_room(&ctx(), vec![need("a", 3 * SEG)])
+        .await
+        .expect("fits");
+    let b = d.make_room(&ctx(), vec![need("a", 3 * SEG)]).await;
+    assert!(b.is_ok(), "a fetch of the same chunk was refused");
 }

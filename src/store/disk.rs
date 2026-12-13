@@ -125,31 +125,26 @@ pub(super) fn allocated_path(path: &str) -> i64 {
     ((u64::from(high) << 32) | u64::from(low)) as i64
 }
 
-/// Queries filesystem block size and total blocks for `path` via `GetDiskFreeSpaceExW`.
+/// Queries filesystem block size, total blocks, and blocks available to this
+/// process for `path` via `GetDiskFreeSpaceExW`.
 #[cfg(windows)]
-fn statfs(path: &str) -> io::Result<(i64, u64)> {
+fn statfs(path: &str) -> io::Result<(i64, u64, u64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let w = wide(path);
-    let mut total = 0u64;
-    // SAFETY: `w` is NUL-terminated; null out-pointers are allowed and `total` is writable.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            w.as_ptr(),
-            std::ptr::null_mut(),
-            &mut total,
-            std::ptr::null_mut(),
-        )
-    };
+    let (mut avail, mut total) = (0u64, 0u64);
+    // SAFETY: `w` is NUL-terminated; the out-pointers are writable or null.
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, std::ptr::null_mut()) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((4096, total / 4096))
+    Ok((4096, total / 4096, avail / 4096))
 }
 
-/// Queries filesystem block size and total blocks for `path` via `statfs(2)`,
-/// retrying on `EINTR`.
+/// Queries filesystem block size, total blocks, and blocks available to
+/// unprivileged processes for `path` via `statfs(2)`, retrying on `EINTR`.
 #[cfg(unix)]
-fn statfs(path: &str) -> io::Result<(i64, u64)> {
+fn statfs(path: &str) -> io::Result<(i64, u64, u64)> {
     let c = CString::new(path).map_err(|_| osx::errno(libc::EINVAL))?;
     // SAFETY: zero-initialized `libc::statfs` populated by `libc::statfs`.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -166,7 +161,7 @@ fn statfs(path: &str) -> io::Result<(i64, u64)> {
         return Err(osx::errno(err.raw_os_error().unwrap_or(libc::EIO)));
     }
     #[allow(clippy::unnecessary_cast)] // field types differ across platforms
-    Ok((st.f_bsize as i64, st.f_blocks as u64))
+    Ok((st.f_bsize as i64, st.f_blocks as u64, st.f_bavail as u64))
 }
 
 impl Store {
@@ -290,9 +285,15 @@ impl Store {
     /// Filesystem block size of the store, falling back to 4096 bytes.
     pub fn block_size(&self) -> i64 {
         match statfs(self.root()) {
-            Ok((bsize, _)) if bsize > 0 => bsize,
+            Ok((bsize, ..)) if bsize > 0 => bsize,
             _ => 4096,
         }
+    }
+
+    /// Bytes the filesystem of the store has available to this process.
+    pub fn available(&self) -> io::Result<i64> {
+        let (bsize, _, avail) = statfs(self.root())?;
+        Ok(avail as i64 * bsize)
     }
 
     /// Reclaims disk space for segment `i` of `fm` by punching a hole, or
@@ -361,6 +362,16 @@ fn open_regular_rw(path: &str) -> io::Result<std::fs::File> {
 /// of 1024, with optional B/iB) or a percentage of the filesystem containing
 /// `dir`. Empty or `"0"` means no budget (0).
 pub fn parse_budget(s: &str, dir: &Path) -> Result<i64, String> {
+    parse_size("disk budget", s, dir)
+}
+
+/// Parses a free-space floor like [`parse_budget`]; a percentage is of the
+/// filesystem's total size. Empty or `"0"` means no floor (0).
+pub fn parse_min_free(s: &str, dir: &Path) -> Result<i64, String> {
+    parse_size("min free", s, dir)
+}
+
+fn parse_size(what: &str, s: &str, dir: &Path) -> Result<i64, String> {
     let s = s.trim();
     if s.is_empty() || s == "0" {
         return Ok(0);
@@ -369,19 +380,19 @@ pub fn parse_budget(s: &str, dir: &Path) -> Result<i64, String> {
         let p = parse_float(pct);
         let Some(p) = p.filter(|p| *p > 0.0 && *p <= 100.0) else {
             return Err(format!(
-                "disk budget {}: want a percentage above 0 and at most 100",
+                "{what} {}: want a percentage above 0 and at most 100",
                 osx::quote(s)
             ));
         };
         let d = dir.to_string_lossy();
-        let (bsize, blocks) =
-            statfs(&d).map_err(|e| format!("disk budget: size of the filesystem of {d}: {e}"))?;
+        let (bsize, blocks, _) =
+            statfs(&d).map_err(|e| format!("{what}: size of the filesystem of {d}: {e}"))?;
         let total = blocks as f64 * bsize as f64;
         return Ok((total * p / 100.0) as i64);
     }
     parse_bytes(s).map_err(|_| {
         format!(
-            "disk budget {}: want bytes (such as 500G) or a percentage (such as 80%)",
+            "{what} {}: want bytes (such as 500G) or a percentage (such as 80%)",
             osx::quote(s)
         )
     })

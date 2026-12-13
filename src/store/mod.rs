@@ -35,7 +35,7 @@ mod uncache_linux_test;
 pub use checks::{
     CheckFailed, ERR_CHECK_FAILED, RangeCheck, check_range, format_checks, parse_checks,
 };
-pub use disk::{RevisionRef, parse_budget, parse_bytes};
+pub use disk::{RevisionRef, parse_budget, parse_bytes, parse_min_free};
 pub use json::{format_rfc3339_nano, to_go_json};
 pub use manifest::{
     DEFAULT_SEGMENT_SIZE, FileManifest, HashInput, MAX_SEGMENT_SIZE, MIN_SEGMENT_SIZE, Manifest,

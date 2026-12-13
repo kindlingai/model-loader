@@ -234,3 +234,20 @@ fn remove_revision_rejects_traversal() {
     }
     assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
 }
+
+#[test]
+fn parse_min_free_values() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(parse_min_free("", dir.path()), Ok(0));
+    assert_eq!(parse_min_free("0", dir.path()), Ok(0));
+    assert_eq!(parse_min_free("50G", dir.path()), Ok(50 << 30));
+    assert!(parse_min_free("5%", dir.path()).unwrap() > 0);
+    assert_eq!(
+        parse_min_free("0%", dir.path()).unwrap_err(),
+        r#"min free "0%": want a percentage above 0 and at most 100"#
+    );
+    assert_eq!(
+        parse_min_free("5Q", dir.path()).unwrap_err(),
+        r#"min free "5Q": want bytes (such as 500G) or a percentage (such as 80%)"#
+    );
+}

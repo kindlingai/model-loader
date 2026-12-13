@@ -158,7 +158,7 @@ pub struct StatusResponse {
     pub disk: Option<DiskStatus>,
 }
 
-/// A node's disk budget and use.
+/// A node's disk budget, free-space floor, and use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiskStatus {
@@ -170,9 +170,17 @@ pub struct DiskStatus {
     /// from its origin in progress.
     #[serde(deserialize_with = "nullable")]
     pub used_bytes: i64,
-    /// What eviction could remove now. Counted only with a budget.
+    /// What eviction could remove now. Counted only with a budget or a
+    /// free-space floor.
     #[serde(deserialize_with = "nullable")]
     pub evictable_bytes: i64,
+    /// The free space eviction keeps on the store's filesystem
+    /// (`--min-free`); 0 means no floor.
+    #[serde(deserialize_with = "nullable")]
+    pub min_free_bytes: i64,
+    /// Held bytes eviction has removed since the process started.
+    #[serde(deserialize_with = "nullable")]
+    pub evicted_bytes: i64,
 }
 
 /// Reports whether the node's catalog names a model revision.

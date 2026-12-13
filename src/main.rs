@@ -196,6 +196,10 @@ struct ServeArgs {
     #[arg(long, value_name = "BUDGET", default_value = "")]
     disk_budget: String,
 
+    /// Free space to keep on the store's filesystem as bytes (e.g. `50G`) or its percentage (`5%`); off by default.
+    #[arg(long, value_name = "FREE", default_value = "")]
+    min_free: String,
+
     /// Deduplication mode: `off` or `copy` (clone/copy matching SHA-256 files already in store).
     #[arg(long, value_enum, default_value_t = DedupMode::Off)]
     dedup: DedupMode,
@@ -394,6 +398,7 @@ async fn serve(cfg: ValidatedServe, stop: Option<CancellationToken>) -> Result<(
 
     let st = store::Store::open(&args.store).map_err(|e| e.to_string())?;
     let budget = store::parse_budget(&args.disk_budget, Path::new(&args.store))?;
+    let min_free = store::parse_min_free(&args.min_free, Path::new(&args.store))?;
     let reqs = match request::Registry::open(Path::new(&args.store).join("requests")) {
         Err(e) => return Err(e.to_string()),
         Ok((reqs, warning)) => {
@@ -428,6 +433,7 @@ async fn serve(cfg: ValidatedServe, stop: Option<CancellationToken>) -> Result<(
         segment_size: 0,
         requests: Some(reqs),
         disk_budget: budget,
+        min_free,
         dedup: args.dedup == DedupMode::Copy,
         relay_for: daemon::parse_relay_for(&args.relay),
     });

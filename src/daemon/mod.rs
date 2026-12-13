@@ -57,7 +57,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
@@ -336,6 +336,10 @@ pub struct Config {
     /// to stay under it. 0 means no budget.
     pub disk_budget: i64,
 
+    /// The free space, in bytes, to keep on the store's filesystem: fetches
+    /// evict what they may to leave it. 0 means no floor.
+    pub min_free: i64,
+
     /// Copies a file another revision in the store holds whole with the
     /// same sha256 instead of fetching it.
     pub dedup: bool,
@@ -373,6 +377,7 @@ impl Config {
             segment_size: 0,
             requests: None,
             disk_budget: 0,
+            min_free: 0,
             dedup: false,
             relay_for: Vec::new(),
         }
@@ -430,6 +435,10 @@ pub struct Daemon {
     segment_size_cfg: i64,
     requests: Option<Arc<request::Registry>>,
     disk_budget: i64,
+    min_free: i64,
+    evicted: AtomicI64, // held bytes evicted since start; see status
+    #[cfg(test)]
+    avail: Mutex<Option<Arc<dyn Fn() -> i64 + Send + Sync>>>, // stands in for the filesystem's free space
     dedup: bool,
     relay_for: Vec<String>,
 
@@ -497,6 +506,10 @@ impl Daemon {
             segment_size_cfg: cfg.segment_size,
             requests: cfg.requests.map(Arc::new),
             disk_budget: cfg.disk_budget,
+            min_free: cfg.min_free,
+            evicted: AtomicI64::new(0),
+            #[cfg(test)]
+            avail: Mutex::new(None),
             dedup: cfg.dedup,
             relay_for: cfg.relay_for,
             limit: Arc::new(Limiter::new(max_concurrent)),
@@ -631,7 +644,10 @@ impl Daemon {
             node_id: self.node_id.clone(),
             roles: self.roles.clone(),
             models: g.statuses.values().cloned().collect(),
-            disk: g.disk,
+            disk: g.disk.map(|ds| DiskStatus {
+                evicted_bytes: self.evicted.load(Ordering::Relaxed),
+                ..ds
+            }),
         }
     }
 

@@ -130,6 +130,14 @@ pub(super) fn segment_needs(
         .collect()
 }
 
+/// Store use, room still to be written by reservations, and the filesystem's
+/// available bytes (measured only with a free-space floor).
+pub(super) struct Space {
+    pub(super) used: i64,
+    pub(super) need: i64,
+    pub(super) avail: Option<i64>,
+}
+
 /// Rounds `n` up to a multiple of `bs`.
 pub(super) fn round_up(n: i64, bs: i64) -> i64 {
     (n + bs - 1) / bs * bs
@@ -252,11 +260,12 @@ impl Daemon {
     }
 
     /// Reserves room for `needs`, freeing space as necessary so that current
-    /// disk use plus all active reservations fits the budget. Returns a
+    /// disk use plus all active reservations fits the budget and the
+    /// filesystem keeps its free-space floor. Returns a
     /// [`Room`] guard to drop once the fetch finishes, or an error if the
     /// needs cannot fit even after evicting everything eligible.
     pub(super) async fn make_room(&self, ctx: &Ctx, needs: Vec<SpaceNeed>) -> Result<Room, Error> {
-        if self.disk_budget <= 0 || needs.is_empty() {
+        if !self.limited() || needs.is_empty() {
             return Ok(Room::none());
         }
         let _disk = self.disk_mu.lock().await;
@@ -322,22 +331,30 @@ impl Daemon {
             // reserved, so re-checking would double-count them.
             return Ok(room);
         }
-        let mut m = self.measure().await;
-        if let Ok((used, need)) = m
-            && used + need > self.disk_budget
+        let mut m = self.space().await;
+        if let Ok(s) = &m
+            && self.over(s) > 0
         {
             self.free_locked(ctx, None).await;
-            m = self.measure().await;
+            m = self.space().await;
         }
-        let (used, need) = match m {
-            Ok(v) => v,
+        let s = match m {
+            Ok(s) => s,
             Err(e) => return Err(Error::other(format!("disk budget: {}", os_error(&e)))),
         };
-        self.set_disk_used(used);
-        if used + need > self.disk_budget {
+        self.set_disk_used(s.used);
+        if self.disk_budget > 0 && s.used + s.need > self.disk_budget {
             return Err(Error::other(format!(
-                "disk budget: {used} bytes on disk and {need} to fetch, over the budget of {} bytes; nothing more may be evicted",
-                self.disk_budget
+                "disk budget: {} bytes on disk and {} to fetch, over the budget of {} bytes; nothing more may be evicted",
+                s.used, s.need, self.disk_budget
+            )));
+        }
+        if self.over(&s) > 0 {
+            return Err(Error::other(format!(
+                "min free: {} bytes available and {} to fetch, under the minimum of {} bytes free; nothing more may be evicted",
+                s.avail.unwrap_or_default(),
+                s.need,
+                self.min_free
             )));
         }
         Ok(room)
@@ -380,11 +397,55 @@ impl Daemon {
         Ok((used, need))
     }
 
-    /// Whether current store use plus all active reservations fits the budget.
-    /// `disk_mu` is held.
+    /// Whether a disk budget or a free-space floor limits the store.
+    pub(super) fn limited(&self) -> bool {
+        self.disk_budget > 0 || self.min_free > 0
+    }
+
+    /// Runs [`Daemon::space_locked`] off the async threads. `disk_mu` is held.
+    async fn space(&self) -> std::io::Result<Space> {
+        let d = self.arc();
+        blocking(move || d.space_locked())
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+    }
+
+    /// Measures use and reservations, then (with a floor) the filesystem's
+    /// available bytes, in that order so a segment landing in between is
+    /// charged twice rather than missed. `disk_mu` is held.
+    pub(super) fn space_locked(&self) -> std::io::Result<Space> {
+        let (used, need) = self.measure_locked()?;
+        let avail = if self.min_free > 0 {
+            #[cfg(test)]
+            let fake = lock(&self.avail).clone();
+            #[cfg(not(test))]
+            let fake: Option<Arc<dyn Fn() -> i64>> = None;
+            Some(match fake {
+                Some(f) => f(),
+                None => self.store.available()?,
+            })
+        } else {
+            None
+        };
+        Ok(Space { used, need, avail })
+    }
+
+    /// Bytes still to free so that use plus reservations fits the budget and
+    /// available space less reservations stays above the floor; 0 when both hold.
+    pub(super) fn over(&self, s: &Space) -> i64 {
+        let mut over = 0;
+        if self.disk_budget > 0 {
+            over = s.used + s.need - self.disk_budget;
+        }
+        if let Some(avail) = s.avail {
+            over = over.max(self.min_free + s.need - avail);
+        }
+        over.max(0)
+    }
+
+    /// Whether the budget and the floor both hold. `disk_mu` is held.
     pub(super) fn fits_locked(&self) -> bool {
-        self.measure_locked()
-            .is_ok_and(|(used, need)| used + need <= self.disk_budget)
+        self.space_locked().is_ok_and(|s| self.over(&s) == 0)
     }
 
     /// Whether `v` is currently being served or its file is being written.

@@ -518,6 +518,21 @@ and what its checksums span) cannot be evicted to make it. At every tick
 the node also frees down to the budget (it may have been lowered) and
 counts what it could evict, for `/status`.
 
+`--min-free` (bytes such as `50G`, or a share of the store's filesystem
+such as `5%`) keeps that much of the filesystem free, whatever else
+writes to it. It is off by default, and works with or without
+`--disk-budget`. A fetch is let in only when the filesystem's available
+bytes, less every reservation's bytes still to write, stay at or above the
+floor; otherwise it frees space the same way as for the budget, and fails
+with a `min free` error if it cannot. Available bytes are read after the
+reservations, so a segment landing meanwhile is counted twice, not missed,
+and reservations are made one at a time, so fetches in flight cannot each
+pass on the same free space. Only held segments the rules below allow are
+freed: the floor never overrides a pin, a segment in use, or the last copy
+in the fleet. If other processes fill the disk below the floor, every tick
+frees what it may toward it. `/status` reports `min_free_bytes` and
+`evicted_bytes`, the held bytes evicted since the process started.
+
 A segment may be evicted only when all of these hold:
 
 - Nothing on this node wants it: no request and no selection entry names

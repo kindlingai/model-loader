@@ -56,7 +56,11 @@ not the whole revision. Once every wanted piece is held and verified its
   filesystem allocated: held segments, a download in progress, and what a
   failed transfer left until it is freed.
 - `evictable_bytes`: what eviction could remove now. Counted only with a
-  budget.
+  budget or a free-space floor.
+- `min_free_bytes`: the free space eviction keeps on the store's filesystem
+  (`--min-free`); 0 means no floor.
+- `evicted_bytes`: held bytes eviction has removed since the process
+  started; it restarts at 0 with the process.
 
 It is worked out at every reconcile tick, and is missing until the first
 one ends.

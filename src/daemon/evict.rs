@@ -1,7 +1,8 @@
 //! Disk-budget eviction, unheld-block reclamation, and retired-revision removal.
 //!
 //! With a disk budget, when current store use plus active reservations exceeds
-//! the budget, space is freed in two phases:
+//! the budget, or with a free-space floor, when the filesystem's available
+//! bytes less active reservations fall below it, space is freed in two phases:
 //!
 //! 1. Unheld blocks left by failed transfers are reclaimed via hole punching.
 //! 2. Eligible held segments are evicted, least recently used first.
@@ -17,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use futures_util::future::join_all;
 
@@ -134,10 +136,10 @@ impl Daemon {
                 return;
             }
         };
-        let Ok((used, need)) = self.measure_locked() else {
+        let Ok(s) = self.space_locked() else {
             return;
         };
-        let mut over = used + need - self.disk_budget;
+        let mut over = self.over(&s);
         let mut vs = vs.into_iter().peekable();
         while vs.peek().is_some() && over > 0 {
             let mut batch = Vec::new();
@@ -156,10 +158,10 @@ impl Daemon {
             for err in self.evict_batch(&batch) {
                 logf!("model-loader: evict: {}", err);
             }
-            let Ok((used, need)) = self.measure_locked() else {
+            let Ok(s) = self.space_locked() else {
                 return;
             };
-            over = used + need - self.disk_budget;
+            over = self.over(&s);
         }
     }
 
@@ -228,11 +230,11 @@ impl Daemon {
     /// use to the budget, and updates `/status` disk metrics.
     pub(super) async fn disk_pass(&self, ctx: &Ctx) {
         let _disk = self.disk_mu.lock().await;
-        if self.disk_budget > 0 {
+        if self.limited() {
             self.retire_locked(ctx).await;
         }
         let mut asked = Asked::new();
-        if self.disk_budget > 0 {
+        if self.limited() {
             let d = self.arc();
             if !blocking(move || d.fits_locked()).await.unwrap_or(true) {
                 self.free_locked(ctx, Some(&mut asked)).await;
@@ -245,7 +247,7 @@ impl Daemon {
                 return;
             }
         };
-        if self.disk_budget <= 0 {
+        if !self.limited() {
             self.set_disk(DiskStatus {
                 used_bytes: used,
                 ..DiskStatus::default()
@@ -260,6 +262,8 @@ impl Daemon {
             budget_bytes: self.disk_budget,
             used_bytes: used,
             evictable_bytes: evictable,
+            min_free_bytes: self.min_free,
+            evicted_bytes: 0,
         });
     }
 
@@ -272,6 +276,7 @@ impl Daemon {
         let budget = self.disk_budget;
         let ds = g.disk.get_or_insert(DiskStatus {
             budget_bytes: budget,
+            min_free_bytes: self.min_free,
             ..DiskStatus::default()
         });
         ds.used_bytes = used;
@@ -552,15 +557,20 @@ impl Daemon {
                             .free_segments(&v.mf.model, &v.mf.revision, fm, &v.runs, true)
                     {
                         errs.push(fail(e));
+                    } else {
+                        self.evicted.fetch_add(v.bytes, Ordering::Relaxed);
                     }
                     continue;
                 }
             }
-            if let Err(e) =
-                self.store
-                    .free_segments(&v.mf.model, &v.mf.revision, fm, &v.runs, false)
+            match self
+                .store
+                .free_segments(&v.mf.model, &v.mf.revision, fm, &v.runs, false)
             {
-                errs.push(fail(e));
+                Ok(()) => {
+                    self.evicted.fetch_add(v.bytes, Ordering::Relaxed);
+                }
+                Err(e) => errs.push(fail(e)),
             }
         }
         (taken.len(), errs)

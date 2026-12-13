@@ -54,6 +54,7 @@ ExecStart=/bin/sh -c '\
   if [ -n "$${MODEL_LOADER_SELECTION:-}" ]; then set -- "$$@" --selection="$$MODEL_LOADER_SELECTION"; fi; \
   if [ -n "$${MODEL_LOADER_PEERS:-}" ]; then set -- "$$@" --peers="$$MODEL_LOADER_PEERS"; fi; \
   if [ -n "$${MODEL_LOADER_DISK_BUDGET:-}" ]; then set -- "$$@" --disk-budget="$$MODEL_LOADER_DISK_BUDGET"; fi; \
+  if [ -n "$${MODEL_LOADER_MIN_FREE:-}" ]; then set -- "$$@" --min-free="$$MODEL_LOADER_MIN_FREE"; fi; \
   if [ -n "$${MODEL_LOADER_ORIGIN_RATE:-}" ]; then set -- "$$@" --origin-rate="$$MODEL_LOADER_ORIGIN_RATE"; fi; \
   if [ -n "$${MODEL_LOADER_PEER_RATE:-}" ]; then set -- "$$@" --peer-rate="$$MODEL_LOADER_PEER_RATE"; fi; \
   if [ -n "$${MODEL_LOADER_NODE_ID:-}" ]; then set -- "$$@" --node-id="$$MODEL_LOADER_NODE_ID"; fi; \

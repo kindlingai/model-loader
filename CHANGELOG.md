@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/kindlingai/model-loader/compare/v0.3.0...v0.3.1) (2026-12-13)
+
+
+### Features
+
+* reserve free space on the model store filesystem ([#89](https://github.com/kindlingai/model-loader/issues/89)) ([92de8f4](https://github.com/kindlingai/model-loader/commit/92de8f4247e3d545fa8e96d9b30220372fa0c461))
+
 ## [0.3.0](https://github.com/kindlingai/model-loader/compare/v0.2.2...v0.3.0) (2026-12-12)
 
 

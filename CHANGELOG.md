@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/kindlingai/model-loader/compare/v0.3.1...v0.3.2) (2026-12-14)
+
+
+### Features
+
+* report held revisions and purge unpinned copies by request ([#91](https://github.com/kindlingai/model-loader/issues/91)) ([d02d19a](https://github.com/kindlingai/model-loader/commit/d02d19ae43a964aba68140d048ea14bc3f952de6))
+
 ## [0.3.1](https://github.com/kindlingai/model-loader/compare/v0.3.0...v0.3.1) (2026-12-13)
 
 

@@ -7,7 +7,7 @@ use super::Daemon;
 use super::testutil::*;
 use crate::catalog::{Pieces, Removal, Selection};
 use crate::request::{self, Request};
-use crate::server::{REMOVAL_BLOCKED, REMOVAL_ERROR, REMOVAL_REMOVED, STATE_READY};
+use crate::server::{REMOVAL_BLOCKED, REMOVAL_REMOVED, STATE_READY};
 use crate::store::Store;
 
 fn removal(id: &str, model: &str) -> Removal {
@@ -215,7 +215,10 @@ async fn purge_never_follows_symlinks() {
     assert_eq!(
         states(&d),
         [
-            ("aaaaaaaaaaaa".to_string(), REMOVAL_ERROR.to_string()),
+            (
+                "aaaaaaaaaaaa".to_string(),
+                crate::server::REMOVAL_ERROR.to_string()
+            ),
             ("bbbbbbbbbbbb".to_string(), REMOVAL_REMOVED.to_string())
         ]
     );

@@ -164,6 +164,36 @@ fn statfs(path: &str) -> io::Result<(i64, u64, u64)> {
     Ok((st.f_bsize as i64, st.f_blocks as u64, st.f_bavail as u64))
 }
 
+/// Removes the file, symlink, or directory tree at `path` without following
+/// symlinks, refusing when its parent directory is a symlink. Reports whether
+/// anything was there.
+fn purge_entry(path: &str) -> io::Result<bool> {
+    let parent = osx::dir_of(path);
+    match std::fs::symlink_metadata(&parent) {
+        Ok(md) if md.file_type().is_symlink() => {
+            return Err(osx::path_err(
+                "remove",
+                path,
+                io::Error::new(io::ErrorKind::InvalidInput, "parent is a symlink"),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(osx::path_err("lstat", &parent, e)),
+        Ok(_) => {}
+    }
+    let r = match std::fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(osx::path_err("lstat", path, e)),
+    };
+    match r {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(osx::path_err("remove", path, e)),
+    }
+}
+
 impl Store {
     /// Lists every model revision with a valid manifest or state file on disk.
     pub fn revisions(&self) -> io::Result<Vec<RevisionRef>> {
@@ -259,6 +289,45 @@ impl Store {
             self.prune_dirs(&osx::dir_of(&p));
         }
         osx::join_errors(errs)
+    }
+
+    /// Deletes everything the store holds for `model@revision`: its files,
+    /// side hashes, state, manifest, and any temporary files an interrupted
+    /// write left. Works without a manifest, so it also clears orphans. Never
+    /// follows symlinks, and refuses when a per-model directory is one.
+    /// Reports whether anything was there.
+    pub fn purge_revision(&self, model: &str, revision: &str) -> io::Result<bool> {
+        let rev_dir = format!("{revision}.d");
+        let files = self.checked_model_dir(model, revision)?;
+        let hashes = self.checked_subpath("hashes", &[model, &rev_dir])?;
+        let manifest = self.checked_manifest_path(model, revision)?;
+        let state = self.checked_state_path(model, revision)?;
+        let (mut found, mut errs) = (false, Vec::new());
+        for p in [&files, &hashes, &manifest, &state] {
+            match purge_entry(p) {
+                Ok(f) => found |= f,
+                Err(e) => errs.push(e),
+            }
+        }
+        for p in [&manifest, &state] {
+            let (dir, tmp) = (osx::dir_of(p), format!(".{}.", osx::base_of(p)));
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&tmp) && name.ends_with(".tmp") {
+                    match purge_entry(&osx::join(&[&dir, &name])) {
+                        Ok(f) => found |= f,
+                        Err(e) => errs.push(e),
+                    }
+                }
+            }
+        }
+        for p in [&files, &hashes, &manifest, &state] {
+            self.prune_dirs(&osx::dir_of(p));
+        }
+        osx::join_errors(errs).map(|()| found)
     }
 
     /// Removes `dir` and empty ancestor directories up to the store's top directories.

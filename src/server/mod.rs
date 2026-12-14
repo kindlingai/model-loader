@@ -124,6 +124,10 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A model nothing has been done for yet.
 pub const STATE_PENDING: &str = "pending";
 /// A model being fetched.
@@ -156,7 +160,64 @@ pub struct StatusResponse {
     /// say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskStatus>,
+    /// The explicit removals the selection asks for, and how each stands.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "nullable")]
+    pub removals: Vec<RemovalStatus>,
+    /// Whether the node honors `[[remove]]` selection entries; absent on a
+    /// node too old to.
+    #[serde(skip_serializing_if = "is_false", deserialize_with = "nullable")]
+    pub download_control: bool,
+    /// Every revision this node's store holds, selected or not, as of its
+    /// last disk pass.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "nullable")]
+    pub held: Vec<HeldStatus>,
 }
+
+/// One revision the node's store holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeldStatus {
+    /// The store's model name.
+    #[serde(deserialize_with = "nullable")]
+    pub model: String,
+    /// The revision.
+    #[serde(deserialize_with = "nullable")]
+    pub revision: String,
+    /// Bytes held and verified.
+    #[serde(deserialize_with = "nullable")]
+    pub bytes: i64,
+    /// ready when every file is held whole, partial otherwise.
+    #[serde(
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "nullable"
+    )]
+    pub state: String,
+}
+
+/// How one `[[remove]]` selection entry stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemovalStatus {
+    /// The entry's `id`.
+    #[serde(deserialize_with = "nullable")]
+    pub id: String,
+    /// The entry's model.
+    #[serde(deserialize_with = "nullable")]
+    pub model: String,
+    /// The entry's revision.
+    #[serde(deserialize_with = "nullable")]
+    pub revision: String,
+    /// removed|blocked|error.
+    #[serde(deserialize_with = "nullable")]
+    pub state: String,
+}
+
+/// Nothing of the revision is held: removed now, or absent already.
+pub const REMOVAL_REMOVED: &str = "removed";
+/// Something still selects or uses the revision, so it stays.
+pub const REMOVAL_BLOCKED: &str = "blocked";
+/// Deleting failed; the next pass retries.
+pub const REMOVAL_ERROR: &str = "error";
 
 /// A node's disk budget, free-space floor, and use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

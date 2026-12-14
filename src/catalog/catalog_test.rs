@@ -215,6 +215,42 @@ fn test_selection_matches() {
 }
 
 #[test]
+fn test_selection_remove_entries() {
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let s = parse_selection(
+        format!("[[remove]]\nid = \"abc123def456\"\nmodel = \"m\"\nrevision = \"{rev}\"\n")
+            .as_bytes(),
+    )
+    .expect("valid removal");
+    assert_eq!(s.remove.len(), 1);
+    assert_eq!(s.remove[0].revision, rev);
+    let bad = |id: &str, model: &str, revision: &str| {
+        let doc =
+            format!("[[remove]]\nid = \"{id}\"\nmodel = \"{model}\"\nrevision = \"{revision}\"\n");
+        parse_selection(doc.as_bytes()).is_err()
+    };
+    assert!(bad("short", "m", rev), "id length");
+    assert!(bad("ABC123DEF456", "m", rev), "id case");
+    assert!(bad("abc123def456", "../m", rev), "model path");
+    assert!(bad("abc123def456", "m", "main"), "branch revision");
+    assert!(
+        bad("abc123def456", "m", &rev.to_uppercase()),
+        "revision case"
+    );
+    let dup = format!(
+        "[[remove]]\nid = \"abc123def456\"\nmodel = \"m\"\nrevision = \"{rev}\"\n[[remove]]\nid = \"abc123def456\"\nmodel = \"n\"\nrevision = \"{rev}\"\n"
+    );
+    assert!(parse_selection(dup.as_bytes()).is_err(), "duplicate id");
+    assert!(
+        parse_selection(
+            b"[[remove]]\nid = \"abc123def456\"\nmodel = \"m\"\nrevision = \"x\"\nextra = 1\n"
+        )
+        .is_err(),
+        "unknown field"
+    );
+}
+
+#[test]
 fn test_catalog_wanted() {
     let c = parse(VALID_DOC.as_bytes()).expect("parse");
     let sel = Selection {

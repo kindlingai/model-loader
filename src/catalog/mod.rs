@@ -311,14 +311,77 @@ pub struct Selection {
     /// Names parts of models. A model `wanted` also matches is held whole.
     #[serde(default, deserialize_with = "nullable")]
     pub partial: Vec<Pieces>,
+    /// Revisions to delete from this node's store, unless something still
+    /// selects or uses them.
+    #[serde(default, deserialize_with = "nullable")]
+    pub remove: Vec<Removal>,
+}
+
+/// An explicit request to purge one revision from the node's store. It
+/// applies to any held copy, whether or not the catalog names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Removal {
+    /// A caller-chosen token of 12 lowercase letters or digits that
+    /// `/status` echoes back.
+    #[serde(default, deserialize_with = "nullable")]
+    pub id: String,
+    /// The store's model name.
+    #[serde(default, deserialize_with = "nullable")]
+    pub model: String,
+    /// The exact revision, a 40-digit lowercase commit hash.
+    #[serde(default, deserialize_with = "nullable")]
+    pub revision: String,
+}
+
+impl Removal {
+    fn validate(&self) -> Result<(), String> {
+        let id_ok = self.id.len() == 12
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        if !id_ok {
+            return Err(format!(
+                "id {} must be 12 lowercase letters or digits",
+                quote(&self.id)
+            ));
+        }
+        if !crate::store::Store::valid_model(&self.model) {
+            return Err(format!("invalid model name {}", quote(&self.model)));
+        }
+        let rev_ok = self.revision.len() == 40
+            && self
+                .revision
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !rev_ok {
+            return Err(format!(
+                "revision {} must be a 40-digit lowercase commit hash",
+                quote(&self.revision)
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Selection {
-    /// Checks every partial entry.
+    /// Checks every partial and removal entry.
     pub fn validate(&self) -> Result<(), Error> {
         for (i, p) in self.partial.iter().enumerate() {
             if let Err(e) = p.validate() {
                 return Err(format!("selection: partial entry {i}: {e}").into());
+            }
+        }
+        let mut ids = HashSet::with_capacity(self.remove.len());
+        for (i, r) in self.remove.iter().enumerate() {
+            if let Err(e) = r.validate() {
+                return Err(format!("selection: remove entry {i}: {e}").into());
+            }
+            if !ids.insert(r.id.as_str()) {
+                return Err(
+                    format!("selection: remove entry {i}: duplicate id {}", quote(&r.id)).into(),
+                );
             }
         }
         Ok(())

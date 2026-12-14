@@ -9,6 +9,7 @@ mod evict;
 mod peer;
 mod pull;
 mod pullstats;
+mod purge;
 mod reconcile;
 mod relay;
 mod requests;
@@ -32,6 +33,8 @@ mod partial_test;
 mod pull_test;
 #[cfg(test)]
 mod pull_workers_test;
+#[cfg(test)]
+mod purge_test;
 #[cfg(test)]
 mod rate_test;
 #[cfg(test)]
@@ -71,7 +74,7 @@ use crate::catalog::gofmt::os_error;
 use crate::catalog::{Catalog, Selection};
 use crate::discovery::Discoverer;
 use crate::request;
-use crate::server::{self, DiskStatus, ModelStatus, StatusResponse};
+use crate::server::{self, DiskStatus, HeldStatus, ModelStatus, RemovalStatus, StatusResponse};
 use crate::source;
 use crate::store::{Manifest, RevisionState, Store};
 use crate::transfer::{self, Ctx, Limiter, PeerClient, Rate, Reorder, Stats};
@@ -396,6 +399,8 @@ struct Shared {
     verified: HashSet<String>,
     reused: HashMap<String, i64>, // bytes copied by dedup, by want::key
     selection: Arc<Selection>,
+    removals: Vec<RemovalStatus>, // see purge_pass
+    held: Vec<HeldStatus>,        // see held_pass
 }
 
 /// What `run` has going: each model's updates channel, and the disk pass
@@ -528,6 +533,8 @@ impl Daemon {
                 verified: HashSet::new(),
                 reused: HashMap::new(),
                 selection: Arc::new(cfg.selection),
+                removals: Vec::new(),
+                held: Vec::new(),
             }),
             change: watch::Sender::new(0),
             states: Mutex::default(),
@@ -648,6 +655,9 @@ impl Daemon {
                 evicted_bytes: self.evicted.load(Ordering::Relaxed),
                 ..ds
             }),
+            removals: g.removals.clone(),
+            download_control: true,
+            held: g.held.clone(),
         }
     }
 

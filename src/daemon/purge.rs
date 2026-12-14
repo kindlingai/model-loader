@@ -1,0 +1,192 @@
+//! Explicit removal of revisions the selection's `[[remove]]` entries name,
+//! and the held-revision inventory `/status` reports.
+//!
+//! A removal deletes everything the store holds for one exact `model@revision`,
+//! including orphans no catalog entry names. It never runs while the selection
+//! or a consumer request still wants the revision, or while a reconcile pass,
+//! a fetch, or a reader uses it.
+
+use std::sync::Arc;
+
+use super::reserve::{InUse, ReclaimGuard, revision_in_use_locked, use_key};
+use super::{Daemon, blocking, lock};
+use crate::catalog::Removal;
+use crate::catalog::gofmt::os_error;
+use crate::logf;
+use crate::server::{
+    HeldStatus, REMOVAL_BLOCKED, REMOVAL_ERROR, REMOVAL_REMOVED, RemovalStatus, STATE_PARTIAL,
+    STATE_READY,
+};
+use crate::store::RevisionRef;
+use crate::want;
+
+/// Chunk index `begin_reconcile` passes to [`use_key`] to mark a revision's
+/// reconcile pass as running.
+const RECONCILE_USE: i64 = -2;
+
+impl Daemon {
+    /// Acts on every `[[remove]]` entry of the selection and publishes how
+    /// each stands. `disk_mu` is held.
+    pub(super) async fn purge_pass(&self) {
+        let sel = self.selection();
+        let d = self.arc();
+        let Ok(out) = blocking(move || {
+            sel.remove
+                .iter()
+                .map(|r| RemovalStatus {
+                    id: r.id.clone(),
+                    model: r.model.clone(),
+                    revision: r.revision.clone(),
+                    state: d.purge_one(r).to_string(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        else {
+            return;
+        };
+        let mut g = lock(&self.mu);
+        if g.removals != out {
+            g.removals = out;
+            drop(g);
+            self.notify();
+        }
+    }
+
+    /// Deletes one revision unless something wants or uses it. Blocking.
+    fn purge_one(&self, r: &Removal) -> &'static str {
+        let key = want::key(&r.model, &r.revision);
+        let _purging = {
+            // `pin_mu` orders this check against selection reloads and request
+            // changes; the revision key in `reclaiming` then keeps new fetches
+            // and writers out while the files go.
+            let _pin = lock(&self.pin_mu);
+            if self.selected_exactly(&r.model, &r.revision) {
+                return REMOVAL_BLOCKED;
+            }
+            let mut s = lock(&self.serving.state);
+            let rr = RevisionRef::new(&r.model, &r.revision);
+            if revision_in_use_locked(&s.counts, &rr) || !s.reclaiming.insert(key.clone()) {
+                return REMOVAL_BLOCKED;
+            }
+            ReclaimGuard::new(self.serving.clone(), key.clone())
+        };
+        if let Some(rs) = lock(&self.states).get(&key) {
+            rs.close();
+        }
+        let load = lock(&self.state_load_mu);
+        let res = self.store.purge_revision(&r.model, &r.revision);
+        lock(&self.states).remove(&key);
+        drop(load);
+        {
+            let mut g = lock(&self.mu);
+            g.verified.remove(&key);
+            g.reused.remove(&key);
+            g.statuses.remove(&key);
+        }
+        match res {
+            Ok(found) => {
+                if found {
+                    logf!(
+                        "model-loader: removed {}@{} on request",
+                        r.model,
+                        r.revision
+                    );
+                }
+                REMOVAL_REMOVED
+            }
+            Err(e) => {
+                logf!(
+                    "model-loader: remove {}@{}: {}",
+                    r.model,
+                    r.revision,
+                    os_error(&e)
+                );
+                REMOVAL_ERROR
+            }
+        }
+    }
+
+    /// Whether the selection or a consumer request wants exactly
+    /// `model@revision`.
+    fn selected_exactly(&self, model: &str, revision: &str) -> bool {
+        let sel = self.selection();
+        let (sel, _) = self.with_requests(&sel);
+        let catalog = self.catalog();
+        let (wants, _) = want::from_selection(&catalog, &sel);
+        wants
+            .iter()
+            .any(|w| w.model.name == model && w.model.revision == revision)
+            // A partial entry naming a model the catalog lacks still pins it.
+            || sel.partial.iter().any(|p| {
+                p.model == model
+                    && (p.revision == revision
+                        || (p.revision.is_empty()
+                            && !catalog.models.iter().any(|m| m.name == model)))
+            })
+    }
+
+    /// Marks a reconcile pass of `model@revision` as running, or returns
+    /// `None` while the revision is being removed.
+    pub(super) fn begin_reconcile(&self, model: &str, revision: &str) -> Option<InUse> {
+        let mut s = lock(&self.serving.state);
+        if s.reclaiming.contains(&want::key(model, revision)) {
+            return None;
+        }
+        let k = use_key(model, revision, "", RECONCILE_USE);
+        *s.counts.entry(k.clone()).or_insert(0) += 1;
+        Some(InUse {
+            serving: self.serving.clone(),
+            keys: vec![k],
+        })
+    }
+
+    /// Lists every revision the store holds for `/status`. `disk_mu` is held.
+    pub(super) async fn held_pass(&self) {
+        let d = self.arc();
+        let Ok(held) = blocking(move || d.held_revisions()).await else {
+            return;
+        };
+        let mut g = lock(&self.mu);
+        if g.held != held {
+            g.held = held;
+            drop(g);
+            self.notify();
+        }
+    }
+
+    fn held_revisions(&self) -> Vec<HeldStatus> {
+        let refs = match self.store.revisions() {
+            Ok(r) => r,
+            Err(e) => {
+                logf!("model-loader: list held revisions: {}", os_error(&e));
+                return Vec::new();
+            }
+        };
+        let mut out: Vec<HeldStatus> = refs
+            .into_iter()
+            .map(|r| {
+                let mut h = HeldStatus {
+                    model: r.model.clone(),
+                    revision: r.revision.clone(),
+                    state: STATE_PARTIAL.to_string(),
+                    ..HeldStatus::default()
+                };
+                if let Ok(mf) = self
+                    .store
+                    .load_manifest(&r.model, &r.revision)
+                    .map(Arc::new)
+                    && let Ok(rs) = self.rev_state(&mf)
+                {
+                    h.bytes = rs.bytes_done(&mf);
+                    if rs.complete() {
+                        h.state = STATE_READY.to_string();
+                    }
+                }
+                h
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.model, &a.revision).cmp(&(&b.model, &b.revision)));
+        out
+    }
+}

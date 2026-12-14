@@ -38,6 +38,20 @@ needs, the same contract home-ops's `wait-model` init containers use today
 against `catalog-status.json`, just reachable over HTTP instead of a shared
 mount.
 
+A node that honors `[[remove]]` entries in its selection (see
+[design.md](design.md)) also reports `"download_control": true`, and:
+
+- `removals`: one `{ "id", "model", "revision", "state" }` per `[[remove]]`
+  entry. `state` is `removed` (nothing of the revision is held now, whether
+  this pass deleted it or it was already absent), `blocked` (the selection, a
+  consumer request, a running fetch, or a reader still uses it), or `error`
+  (deleting failed; the next pass retries).
+- `held`: every revision the node's store holds, wanted or not, as
+  `{ "model", "revision", "bytes", "state" }` with `state` `ready` or
+  `partial`, refreshed on each disk pass.
+
+Both are omitted when empty, and older nodes send neither field.
+
 `bytes_reused`, when present, is how much of the revision this process
 copied from a file with the same sha256 that its store already held,
 instead of fetching it (`--dedup`; see "Content dedup" in `docs/design.md`).

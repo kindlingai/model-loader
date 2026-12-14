@@ -37,6 +37,10 @@ impl Daemon {
         mut updates: Option<watch::Receiver<Option<Want>>>,
     ) -> Result<(), Error> {
         let m = &w.model;
+        // A revision being removed is skipped; the next pass sees what the selection says then.
+        let Some(_running) = self.begin_reconcile(&m.name, &m.revision) else {
+            return Ok(());
+        };
         let manifest = match self.load_manifest_async(&m.name, &m.revision).await {
             Ok(mf) => Arc::new(mf),
             Err(_) => match self.acquire_manifest(ctx, w).await {

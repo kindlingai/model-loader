@@ -570,6 +570,28 @@ a budget nothing is evicted or removed.
 
 ## Network protocol
 
+### Explicit removal
+
+`[[remove]]` entries ask a node to delete one revision from its store:
+
+```toml
+[[remove]]
+id = "k3m9x2a7b1cz" # 12 lowercase letters or digits; /status echoes it
+model = "glm-5.3"
+revision = "0123456789abcdef0123456789abcdef01234567" # 40-digit commit hash
+```
+
+The node deletes the revision's files, side hashes, state, and manifest by
+exact `model@revision`, including orphans no catalog entry names. It never
+follows symlinks, and it refuses a model directory that is one. It waits
+(`blocked` in `/status.removals`) while the selection or a saved request still
+names the revision, a fetch or reconcile pass runs for it, or a reader holds
+it, and it fences out new fetches while it deletes. An entry for a revision
+that is already absent reports `removed`. Entries stay in force until the
+selection drops them; a revision the selection names again later is fetched
+again. A malformed entry fails the whole selection file, so the last good
+selection stays in force.
+
 Every node, root or peer, runs the same small HTTP server (see
 [protocol.md](protocol.md)):
 

@@ -564,6 +564,7 @@ mod tests {
                     ..Pieces::default()
                 },
             ],
+            ..Selection::default()
         };
         let (ws, err) = from_selection(&c, &s);
         assert!(err.is_none(), "{err:?}");

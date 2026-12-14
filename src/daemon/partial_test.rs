@@ -151,6 +151,7 @@ async fn daemon_partial_selection() {
         Selection {
             wanted: vec!["glm".into()],
             partial: ranges(Vec::new()).partial,
+            ..Selection::default()
         },
         false,
     );
@@ -184,6 +185,7 @@ async fn daemon_partial_selection_unknown_model() {
                 model: "nope".into(),
                 ..Pieces::default()
             }],
+            ..Selection::default()
         },
         static_peers(&[]),
     ));

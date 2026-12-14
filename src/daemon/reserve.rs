@@ -201,7 +201,8 @@ pub(super) struct Serving {
 pub(super) struct ServingState {
     pub(super) counts: HashMap<String, i64>,
     /// File keys (`use_key(..., FILE_USE)`) currently undergoing hole-punching
-    /// or unlinking; new writers wait until the operation finishes.
+    /// or unlinking, and revision keys (`want::key`) being removed; new
+    /// writers wait until the operation finishes.
     pub(super) reclaiming: HashSet<String>,
 }
 
@@ -475,10 +476,11 @@ impl Daemon {
         fm: &FileManifest,
     ) -> InUse {
         let fk = use_key(model, revision, &fm.path, FILE_USE);
+        let rk = want::key(model, revision);
         loop {
             let notified = {
                 let mut s = lock(&self.serving.state);
-                if !s.reclaiming.contains(&fk) {
+                if !s.reclaiming.contains(&fk) && !s.reclaiming.contains(&rk) {
                     *s.counts.entry(fk.clone()).or_insert(0) += 1;
                     return InUse {
                         serving: self.serving.clone(),
@@ -495,8 +497,9 @@ impl Daemon {
     /// reclaim or unlink is currently operating on that file.
     pub(super) fn writing_blocking(&self, model: &str, revision: &str, fm: &FileManifest) -> InUse {
         let fk = use_key(model, revision, &fm.path, FILE_USE);
+        let rk = want::key(model, revision);
         let mut s = lock(&self.serving.state);
-        while s.reclaiming.contains(&fk) {
+        while s.reclaiming.contains(&fk) || s.reclaiming.contains(&rk) {
             s = self
                 .serving
                 .reclaim_cv

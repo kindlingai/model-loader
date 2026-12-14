@@ -230,6 +230,13 @@ impl Daemon {
     /// use to the budget, and updates `/status` disk metrics.
     pub(super) async fn disk_pass(&self, ctx: &Ctx) {
         let _disk = self.disk_mu.lock().await;
+        self.purge_pass().await;
+        self.trim_locked(ctx).await;
+        self.held_pass().await;
+    }
+
+    /// The budget half of [`Daemon::disk_pass`]. `disk_mu` is held.
+    async fn trim_locked(&self, ctx: &Ctx) {
         if self.limited() {
             self.retire_locked(ctx).await;
         }

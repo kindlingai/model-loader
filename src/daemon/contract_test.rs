@@ -137,6 +137,7 @@ async fn store_contract_offline() {
                 }],
                 ..Pieces::default()
             }],
+            ..Selection::default()
         },
         static_peers(&[]),
     );

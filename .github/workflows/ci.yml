@@ -27,6 +27,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check component delivery gates
+        run: |
+          python3 .github/actions/component/test_delivery.py
+          python3 -m unittest discover -s .github/actions/smoke
+
       - name: install Rust
         run: |
           set -euo pipefail

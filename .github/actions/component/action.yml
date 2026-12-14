@@ -1,0 +1,54 @@
+name: Component delivery
+description: Verify a release candidate and wait for signed channel evidence.
+inputs:
+  phase:
+    required: true
+    description: canary, prepare or stable
+  tag:
+    required: true
+    description: Protected vX.Y.Z tag
+  images:
+    description: One versioned image, canary alias and stable alias per line
+    default: ''
+  publisher:
+    required: true
+    description: Authorized receiver repository
+  app-id:
+    required: true
+    description: Release application client ID
+  app-key:
+    required: true
+    description: Release application credential
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        RECEIVER: ${{ inputs.publisher }}
+      run: |
+        set -euo pipefail
+        test -n "$RECEIVER" || { echo '::error::Missing component publisher configuration'; exit 1; }
+        test "${RUNNER_OS}/${RUNNER_ARCH}" = Linux/X64
+        dir=$(mktemp -d)
+        cd "$dir"
+        curl --proto '=https' -fsSL --max-time 90 -o crane.tar.gz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+        echo '0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tar.gz' | sha256sum -c -
+        tar -xzf crane.tar.gz crane
+        echo "$dir" >> "$GITHUB_PATH"
+    - id: dispatch
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.app-key }}
+        owner: kindlingai
+        repositories: ${{ inputs.publisher }}
+        permission-contents: write
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RECEIVER: ${{ inputs.publisher }}
+        DISPATCH_TOKEN: ${{ steps.dispatch.outputs.token }}
+        PHASE: ${{ inputs.phase }}
+        TAG: ${{ inputs.tag }}
+        IMAGES: ${{ inputs.images }}
+      run: python3 "$GITHUB_ACTION_PATH/deliver.py"

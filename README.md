@@ -75,7 +75,7 @@ Merging the Release PR updates `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and
 and publishes:
 
 - `ghcr.io/kindlingai/model-loader:<version>` and `:v<version>` for linux/amd64
-  and linux/arm64 (plus `:latest` for the newest non-prerelease version). The
+  and linux/arm64, with `:canary` after signed delivery. The
   static musl binary is at `/usr/local/bin/model-loader`.
 - GitHub Release assets (`model-loader_<version>_linux_{amd64,arm64}.tar.gz`,
   `model-loader_<version>_darwin_arm64.tar.gz`,
@@ -88,8 +88,13 @@ gh attestation verify model-loader_<version>_linux_arm64.tar.gz -R kindlingai/mo
 gh attestation verify oci://ghcr.io/kindlingai/model-loader@sha256:<digest> -R kindlingai/model-loader
 ```
 
-To republish or backfill an existing `vX.Y.Z` tag manually, trigger
-`.github/workflows/release.yml` via `workflow_dispatch` with the `tag` input.
+The release stays a prerelease while the workflow checks explicit
+`kindling components install model-loader@canary` installs and upgrades.
+A release owner runs **Promote** on `main` with the tested `vX.Y.Z`. Promote
+checks the producer run, signed canary and prior stable version before moving
+the image digest, signed stable pointer and GitHub default. Each move has a
+readback. To withdraw a candidate, attach a release asset named `WITHDRAWN`.
+Retry failed jobs in the original run. Changed bytes require a new version.
 
 ## Layout
 

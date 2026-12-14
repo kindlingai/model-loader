@@ -1,0 +1,26 @@
+{
+  "version": "0.4.7",
+  "registry": "https://registry.npmjs.org",
+  "packages": {
+    "linux-x64": {
+      "package": "@kindlingai/cli-linux-x64",
+      "integrity": "sha512-BiyzpNalu9lgIc8g8zeY6BKebOmwv5yZl9byTQerPApZU04BsaVK7ndShCo2omdPxMI6Mi54ftpBzjoOxvaqzg==",
+      "bin": "package/bin/kindling"
+    },
+    "linux-arm64": {
+      "package": "@kindlingai/cli-linux-arm64",
+      "integrity": "sha512-+935zKh1rsS5KSzI/dNtl5ZBTZjsE28V/JZzs82zi6YZRMMCkwTgA+lfcWgnyesQDu4DCK4k1jEfNZpEBI+rbA==",
+      "bin": "package/bin/kindling"
+    },
+    "darwin-arm64": {
+      "package": "@kindlingai/cli-darwin-arm64",
+      "integrity": "sha512-1aAWAK73U+J2g8BQOcRRd4U3IrUR4nJ7f4UV3Ds88zF7SubAkVbD9qw2BUt9WrkTa2LuIPIwYNRTM7S7bRlsQA==",
+      "bin": "package/bin/kindling"
+    },
+    "windows-x64": {
+      "package": "@kindlingai/cli-win32-x64",
+      "integrity": "sha512-P2RCQM/I05IeCxvafrRgx65zsMzIyW50jgsIOQCTGD2r8FE0VIdY4VR5auh5lsrG7kp8AfQaOprONGqbER5yyQ==",
+      "bin": "package/bin/kindling.exe"
+    }
+  }
+}

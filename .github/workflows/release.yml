@@ -5,7 +5,7 @@
 # this workflow tests the tagged commit, builds each architecture once on a
 # native runner, and publishes:
 #   - ghcr.io/kindlingai/model-loader:<version> and :v<version> for linux/amd64
-#     and linux/arm64, plus :latest for the newest non-prerelease version
+#     and linux/arm64. Promote alone moves :latest.
 #   - linux amd64/arm64, darwin arm64 and windows amd64 tarballs, SHA256SUMS, and
 #     build-provenance attestations attached to the GitHub Release
 name: release
@@ -42,13 +42,9 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
       version: ${{ steps.release.outputs.version }}
-    env:
-      HAS_APP: ${{ secrets.RELEASE_PLEASE_APP_ID != '' && secrets.RELEASE_PLEASE_APP_PRIVATE_KEY != '' }}
     steps:
       - id: app-token
-        if: github.event_name == 'push' && env.HAS_APP == 'true'
-        # Fall back to GITHUB_TOKEN when the app is unavailable or not installed.
-        continue-on-error: true
+        if: github.event_name == 'push'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
@@ -57,10 +53,7 @@ jobs:
         if: github.event_name == 'push'
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          # Mint a GitHub App installation token when configured so Release PRs
-          # automatically trigger pull_request workflows (ci.yml, pr-title.yml);
-          # falls back to GITHUB_TOKEN otherwise.
-          token: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
@@ -77,9 +70,6 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
       commit: ${{ steps.resolve.outputs.commit }}
-      prerelease: ${{ steps.resolve.outputs.prerelease }}
-      update_latest: ${{ steps.resolve.outputs.update_latest }}
-      windows: ${{ steps.resolve.outputs.windows }}
     steps:
       - id: resolve
         env:
@@ -87,51 +77,21 @@ jobs:
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
         run: |
           set -euo pipefail
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::tag must match vX.Y.Z (optional -prerelease), got: $TAG"
-            exit 1
+          [[ $GITHUB_REF == refs/heads/main && $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            [[ $GITHUB_ACTOR_ID == 137969418 || $GITHUB_ACTOR_ID == 512240 ]]
+            [[ $GITHUB_TRIGGERING_ACTOR == "$GITHUB_ACTOR" ]]
           fi
           # Confirm refs/tags/$TAG exists as an exact tag ref, then dereference (handles annotated tags).
           gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
             | jq -e --arg ref "refs/tags/$TAG" 'type == "object" and .ref == $ref' >/dev/null
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          # Backfills must use the platforms supported by the tagged source.
-          windows=true
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            gh api -H 'Accept: application/vnd.github.raw+json' \
-              "repos/$GITHUB_REPOSITORY/contents/.github/workflows/release.yml?ref=$commit" > tagged-release.yml
-            grep -q '^  build-windows:' tagged-release.yml || windows=false
-          fi
-          version="${TAG#v}"
-          prerelease=false
-          [[ "$version" == *-* ]] && prerelease=true
-          update_latest=false
-          if [ "$prerelease" = false ]; then
-            gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' > tags.txt
-            highest=$(python3 - <<'PY'
-          import pathlib, re
-
-          versions = []
-          for line in pathlib.Path("tags.txt").read_text().splitlines():
-              m = re.fullmatch(r"refs/tags/v(\d+)\.(\d+)\.(\d+)", line.strip())
-              if m:
-                  versions.append((tuple(int(x) for x in m.groups()), m.group(0)[len("refs/tags/"):]))
-          print(max(versions)[1] if versions else "")
-          PY
-            )
-            if [ "$TAG" = "$highest" ]; then
-              update_latest=true
-            else
-              echo "latest stable tag is $highest; :latest stays"
-            fi
-          fi
+          [[ $commit == "$GITHUB_SHA" ]] || { echo '::error::Release tag must match this main commit'; exit 1; }
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -qx true
           {
             echo "tag=$TAG"
-            echo "version=$version"
+            echo "version=${TAG#v}"
             echo "commit=$commit"
-            echo "prerelease=$prerelease"
-            echo "update_latest=$update_latest"
-            echo "windows=$windows"
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -232,7 +192,8 @@ jobs:
           [ "$got" = "model-loader $VERSION" ]
           cp README.md LICENSE "build/$name/"
           tar -C build -czf "dist/$name.tar.gz" "$name"
-          ls -l dist
+          tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/$name/model-loader" --version)" = "model-loader $VERSION"
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
@@ -247,7 +208,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p digests
-          ref="$IMAGE:staging-${{ matrix.arch }}"
+          ref="$IMAGE:staging-${GITHUB_RUN_ID}-${{ matrix.arch }}"
           docker tag "model-loader:$VERSION" "$ref"
           docker push -q "$ref"
           d=$(docker buildx imagetools inspect --raw "$ref" | sha256sum | cut -d' ' -f1)
@@ -305,8 +266,8 @@ jobs:
           install -m 0755 "$bin" "build/$name/model-loader"
           cp README.md LICENSE "build/$name/"
           tar -C build -czf "dist/$name.tar.gz" "$name"
-          tar -tzf "dist/$name.tar.gz"
-          ls -l dist
+          tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/$name/model-loader" --version)" = "model-loader $VERSION"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: build-darwin-arm64
@@ -316,7 +277,6 @@ jobs:
 
   build-windows:
     needs: [setup, test]
-    if: needs.setup.outputs.windows == 'true'
     name: build / windows-amd64
     runs-on: windows-latest
     timeout-minutes: 40
@@ -360,8 +320,9 @@ jobs:
           cp "$bin" "build/$name/model-loader.exe"
           cp README.md LICENSE "build/$name/"
           tar -C build -czf "dist/$name.tar.gz" "$name"
-          tar -tzf "dist/$name.tar.gz"
-          ls -l dist
+          mkdir unpacked
+          tar -xzf "dist/$name.tar.gz" -C unpacked
+          test "$("unpacked/$name/model-loader.exe" --version)" = "model-loader $VERSION"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: build-windows-amd64
@@ -371,11 +332,6 @@ jobs:
 
   release:
     needs: [setup, build, build-macos, build-windows]
-    if: >-
-      !cancelled() && needs.setup.result == 'success' &&
-      needs.build.result == 'success' && needs.build-macos.result == 'success' &&
-      (needs.build-windows.result == 'success' ||
-      (needs.setup.outputs.windows == 'false' && needs.build-windows.result == 'skipped'))
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     concurrency:
@@ -401,21 +357,26 @@ jobs:
         name: Join multi-arch image tags
         env:
           VERSION: ${{ needs.setup.outputs.version }}
-          UPDATE_LATEST: ${{ needs.setup.outputs.update_latest }}
         run: |
           set -euo pipefail
-          args=(-t "$IMAGE:$VERSION" -t "$IMAGE:v$VERSION")
-          if [ "$UPDATE_LATEST" = true ]; then
-            args+=(-t "$IMAGE:latest")
-          fi
-          docker buildx imagetools create "${args[@]}" \
+          docker buildx imagetools create -t "$IMAGE:staging-$GITHUB_RUN_ID" \
             "$(cat build/build-amd64/digests/amd64)" \
             "$(cat build/build-arm64/digests/arm64)"
+          staged="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:staging-$GITHUB_RUN_ID" | sha256sum | cut -d' ' -f1)"
+          for ref in "$IMAGE:$VERSION" "$IMAGE:v$VERSION"; do
+            if docker buildx imagetools inspect --raw "$ref" > existing.json 2> err; then
+              test "$staged" = "sha256:$(sha256sum existing.json | cut -d' ' -f1)"
+            else
+              grep -Eqi 'not found|manifest unknown' err || { cat err; exit 1; }
+              docker buildx imagetools create -t "$ref" "$IMAGE@$staged"
+            fi
+          done
           platforms=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | grep Platform)
           echo "$platforms"
           grep -q 'linux/amd64' <<< "$platforms"
           grep -q 'linux/arm64' <<< "$platforms"
           digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | sha256sum | cut -d' ' -f1)"
+          test "$digest" = "$staged"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Assemble tarballs and SHA256SUMS
         env:
@@ -424,8 +385,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           find build -type f -name '*.tar.gz' -exec cp {} dist/ \;
-          targets=(linux_amd64 linux_arm64 darwin_arm64)
-          if [ "${{ needs.setup.outputs.windows }}" = true ]; then targets+=(windows_amd64); fi
+          targets=(linux_amd64 linux_arm64 darwin_arm64 windows_amd64)
           for target in "${targets[@]}"; do
             test -f "dist/model-loader_${VERSION}_${target}.tar.gz"
           done
@@ -449,7 +409,6 @@ jobs:
           TAG: ${{ needs.setup.outputs.tag }}
           VERSION: ${{ needs.setup.outputs.version }}
           COMMIT: ${{ needs.setup.outputs.commit }}
-          PRERELEASE: ${{ needs.setup.outputs.prerelease }}
           DIGEST: ${{ steps.join.outputs.digest }}
           PUBLIC: ${{ github.event.repository.visibility == 'public' }}
         run: |
@@ -474,8 +433,15 @@ jobs:
             echo "<!-- model-loader-artifacts:end -->"
           } > artifacts.md
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          if gh release view "$TAG" --json isDraft --jq .isDraft | grep -qx true; then
+            for asset in dist/*; do
+              old=$(gh release view "$TAG" --json assets | jq -r --arg file "${asset##*/}" '.assets[] | select(.name==$file) | .digest')
+              if [[ -n "$old" ]]; then
+                test "$old" = "sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
+              else
+                gh release upload "$TAG" "$asset"
+              fi
+            done
             gh release view "$TAG" --json body --jq .body > body.md
             python3 - <<'PY'
           import pathlib, re
@@ -494,8 +460,57 @@ jobs:
               updated = block + "\n"
           pathlib.Path("updated_body.md").write_text(updated)
           PY
-            gh release edit "$TAG" --notes-file updated_body.md
+            gh release edit "$TAG" --notes-file updated_body.md --draft=false --prerelease --latest=false
           else
-            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --prerelease="$PRERELEASE" \
-              --generate-notes --notes-file artifacts.md
+            echo '::error::Expected a release draft'
+            exit 1
           fi
+
+  ready:
+    name: Candidate ready
+    needs: [setup, test, build, build-macos, build-windows, release]
+    if: ${{ !cancelled() && needs.setup.result == 'success' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+
+  canary:
+    needs: [setup, ready]
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 45
+    concurrency:
+      group: component-channel
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: kindlingai/model-loader/.github/actions/component@486c68a05fb86aea89f58615f30ec5b2c273b147
+        with:
+          phase: canary
+          tag: ${{ needs.setup.outputs.tag }}
+          images: ghcr.io/kindlingai/model-loader:${{ needs.setup.outputs.version }} canary latest
+          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
+          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+
+  install:
+    name: Canary install
+    needs: [setup, canary]
+    uses: ./.github/workflows/component-smoke.yml
+    with:
+      version: ${{ needs.setup.outputs.version }}
+
+  verified:
+    name: Canary verified
+    needs: install
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - run: test "${{ needs.install.result }}" = success

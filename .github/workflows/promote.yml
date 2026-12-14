@@ -33,14 +33,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: kindlingai/model-loader/.github/actions/component@486c68a05fb86aea89f58615f30ec5b2c273b147
+      - uses: kindlingai/model-loader/.github/actions/component@5829b56de73c528dfcfc71f719dd39276eaef07c
         with:
           phase: prepare
           tag: ${{ inputs.version }}
           publisher: ${{ secrets.COMPONENT_PUBLISHER }}
           app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
           app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-      - uses: kindlingai/model-loader/.github/actions/component@486c68a05fb86aea89f58615f30ec5b2c273b147
+      - uses: kindlingai/model-loader/.github/actions/component@5829b56de73c528dfcfc71f719dd39276eaef07c
         with:
           phase: stable
           tag: ${{ inputs.version }}

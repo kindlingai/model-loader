@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing vX.Y.Z tag to build and publish"
+        description: "Draft vX.Y.Z tag at the current main commit (retry failed jobs in the original run instead)"
         type: string
         required: true
 
@@ -56,6 +56,15 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          # Don't open another PR while the new draft is still being indexed.
+          skip-github-pull-request: true
+      - if: github.event_name == 'push' && steps.release.outputs.release_created != 'true'
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
 
   setup:
     needs: release-please
@@ -65,7 +74,8 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
-      contents: read
+      # GitHub hides draft releases from readers without push access.
+      contents: write
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
@@ -87,7 +97,8 @@ jobs:
             | jq -e --arg ref "refs/tags/$TAG" 'type == "object" and .ref == $ref' >/dev/null
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
           [[ $commit == "$GITHUB_SHA" ]] || { echo '::error::Release tag must match this main commit'; exit 1; }
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -qx true
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          [[ $draft == true ]] || { echo "::error::$TAG is already published. Use a new version, not a rebuild."; exit 1; }
           {
             echo "tag=$TAG"
             echo "version=${TAG#v}"

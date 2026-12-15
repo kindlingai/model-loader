@@ -810,6 +810,7 @@ impl Daemon {
         })
         .await
         .unwrap_or_else(Some);
+        self.prune_expired_requests();
         let sel = self.selection();
         let (sel, prio) = self.with_requests(&sel);
         let (mut wants, err) = want::from_selection(&self.catalog(), &sel);

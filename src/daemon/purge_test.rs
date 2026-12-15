@@ -246,3 +246,103 @@ async fn status_reports_held_revisions_and_download_control() {
     assert!(j.get("removals").is_none(), "empty removals are omitted");
     assert_eq!(j["held"][0]["state"], "ready");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn purge_prunes_orphaned_and_expired_requests() {
+    let _c = chunk1();
+    let (_dir, st) = temp_store();
+    seed_files(&st, "retired", 0, &[("a.bin", &pattern(64, b'r'))]);
+    seed_files(&st, "leased", 0, &[("a.bin", &pattern(64, b'l'))]);
+
+    // Case 1: uncataloged local request left behind after the operator retired
+    // the revision must be pruned rather than blocking explicit removal.
+    let (d, _r) = node(
+        &st,
+        &["leased"],
+        Selection::default(),
+        vec![removal("aaaaaaaaaaaa", "retired")],
+    );
+    let reqs = d.requests.as_ref().expect("requests");
+    reqs.put(Request {
+        name: "tessera-retired".into(),
+        pieces: Pieces {
+            model: "retired".into(),
+            revision: "r1".into(),
+            ..Pieces::default()
+        },
+        ..Request::default()
+    })
+    .expect("put orphaned");
+    d.purge_pass().await;
+    assert_eq!(
+        states(&d),
+        [("aaaaaaaaaaaa".to_string(), REMOVAL_REMOVED.to_string())]
+    );
+    assert!(gone(&st, "retired"));
+    assert!(reqs.get("tessera-retired").is_none());
+
+    // Case 2: active leased request blocks removal even if uncataloged,
+    // allows identical lease renewal after catalog removal, and unblocks on expiry.
+    let (d, rdir) = node(
+        &st,
+        &[],
+        Selection::default(),
+        vec![removal("bbbbbbbbbbbb", "leased")],
+    );
+    let leased_req = Request {
+        name: "tessera-leased".into(),
+        pieces: Pieces {
+            model: "leased".into(),
+            revision: "r1".into(),
+            ..Pieces::default()
+        },
+        ttl_seconds: 300,
+        ..Request::default()
+    };
+    d.requests
+        .as_ref()
+        .expect("requests")
+        .put(leased_req.clone())
+        .expect("put leased");
+    d.put_request(leased_req)
+        .expect("identical lease renewal succeeds after catalog removal");
+    d.purge_pass().await;
+    assert_eq!(
+        states(&d),
+        [("bbbbbbbbbbbb".to_string(), REMOVAL_BLOCKED.to_string())]
+    );
+    assert!(st.has_manifest("leased", "r1"));
+
+    // Simulate an elapsed lease on disk and reopen Registry (as after a crash/restart).
+    let req_path = rdir.path().join("tessera-leased.json");
+    let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&req_path).unwrap()).unwrap();
+    raw["updated"] = serde_json::json!("2020-01-01T00:00:00Z");
+    fs::write(&req_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+    let (reopened, _) = request::Registry::open(rdir.path()).expect("reopen");
+    let mut cfg = config(
+        "spark-m",
+        &["peer"],
+        &st,
+        vec![unused_model("leased")],
+        Selection {
+            remove: vec![removal("bbbbbbbbbbbb", "leased")],
+            ..Selection::default()
+        },
+        static_peers(&[]),
+    );
+    cfg.requests = Some(reopened);
+    let d2 = Daemon::new(cfg);
+    d2.purge_pass().await;
+    assert_eq!(
+        states(&d2),
+        [("bbbbbbbbbbbb".to_string(), REMOVAL_REMOVED.to_string())]
+    );
+    assert!(gone(&st, "leased"));
+    assert!(
+        d2.requests
+            .as_ref()
+            .unwrap()
+            .get("tessera-leased")
+            .is_none()
+    );
+}

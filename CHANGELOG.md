@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/kindlingai/model-loader/compare/v0.3.2...v0.3.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **release:** resolve loader drafts and validate Promote candidates ([#95](https://github.com/kindlingai/model-loader/issues/95)) ([3d6d7e6](https://github.com/kindlingai/model-loader/commit/3d6d7e6bc9c8a2a2d33daf4fcd758aa8e99333d0))
+
 ## [0.3.2](https://github.com/kindlingai/model-loader/compare/v0.3.1...v0.3.2) (2026-12-14)
 
 

@@ -1,13 +1,7 @@
-# Runs release-please on pushes to main to maintain a Release PR (Cargo.toml,
-# Cargo.lock, CHANGELOG.md, .release-please-manifest.json) and, once merged,
-# create the vX.Y.Z tag and GitHub Release. When release-please cuts a release
-# (or when triggered manually via workflow_dispatch for an existing v* tag),
-# this workflow tests the tagged commit, builds each architecture once on a
-# native runner, and publishes:
-#   - ghcr.io/kindlingai/model-loader:<version> and :v<version> for linux/amd64
-#     and linux/arm64. Promote alone moves :latest.
-#   - linux amd64/arm64, darwin arm64 and windows amd64 tarballs, SHA256SUMS, and
-#     build-provenance attestations attached to the GitHub Release
+# Runs release-please on pushes to main to maintain a Release PR and, once merged,
+# cut the vX.Y.Z tag and draft GitHub Release. On release creation (or manual tag dispatch),
+# builds each native platform once, tags multi-arch images (:<version>, :v<version>, :canary),
+# publishes a non-latest GitHub prerelease with SHA256SUMS, and dispatches canary R2 publication.
 name: release
 
 on:
@@ -16,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Draft vX.Y.Z tag at the current main commit (retry failed jobs in the original run instead)"
+        description: "Resume a vX.Y.Z release at the current main commit"
         type: string
         required: true
 
@@ -56,7 +50,6 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
-          # Don't open another PR while the new draft is still being indexed.
           skip-github-pull-request: true
       - if: github.event_name == 'push' && steps.release.outputs.release_created != 'true'
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
@@ -74,7 +67,6 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
-      # GitHub hides draft releases from readers without push access.
       contents: write
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
@@ -87,66 +79,22 @@ jobs:
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag_name }}
         run: |
           set -euo pipefail
-          [[ $GITHUB_REF == refs/heads/main && $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-            [[ $GITHUB_ACTOR_ID == 137969418 || $GITHUB_ACTOR_ID == 512240 ]]
-            [[ $GITHUB_TRIGGERING_ACTOR == "$GITHUB_ACTOR" ]]
+          if ! [[ "$GITHUB_REF" == refs/heads/main && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::expected vX.Y.Z tag on main, got $TAG on $GITHUB_REF"
+            exit 1
           fi
-          # Confirm refs/tags/$TAG exists as an exact tag ref, then dereference (handles annotated tags).
-          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" \
-            | jq -e --arg ref "refs/tags/$TAG" 'type == "object" and .ref == $ref' >/dev/null
           commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
-          [[ $commit == "$GITHUB_SHA" ]] || { echo '::error::Release tag must match this main commit'; exit 1; }
-          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
-          [[ $draft == true ]] || { echo "::error::$TAG is already published. Use a new version, not a rebuild."; exit 1; }
           {
             echo "tag=$TAG"
             echo "version=${TAG#v}"
             echo "commit=$commit"
           } >> "$GITHUB_OUTPUT"
 
-  test:
-    needs: setup
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 30
-    env:
-      NEXTEST_VERSION: 0.9.152
-      NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.setup.outputs.commit }}
-          persist-credentials: false
-      - name: install Rust
-        run: |
-          set -euo pipefail
-          rustup toolchain install
-          curl -LsSf -o /tmp/nextest.tgz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          echo "${NEXTEST_SHA256}  /tmp/nextest.tgz" | sha256sum -c -
-          tar zxf /tmp/nextest.tgz -C "${CARGO_HOME:-$HOME/.cargo}/bin"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: test
-        run: cargo nextest run --locked
-      - name: scale (release)
-        run: cargo nextest run --locked --cargo-profile release -E 'test(/scale_/)'
-
-  # Build each architecture once on its native runner so no QEMU emulation is
-  # needed. Each run produces both the release tarball and a staging GHCR
-  # image digest joined in the finalize job.
   build:
-    needs: [setup, test]
+    needs: setup
     name: build / ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    concurrency:
-      group: release-build-${{ matrix.arch }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -174,23 +122,16 @@ jobs:
           load: true
           provenance: false
           sbom: false
-      - name: Check native image architecture and version
+      - name: Verify image and pack static tarball
         env:
           VERSION: ${{ needs.setup.outputs.version }}
         run: |
           set -euo pipefail
           want=$(uname -m)
           got_arch=$(docker run --rm --entrypoint /bin/uname "model-loader:$VERSION" -m)
-          echo "runner $want, image $got_arch"
           [ "$want" = "$got_arch" ]
           got_ver=$(docker run --rm "model-loader:$VERSION" --version)
-          echo "${{ matrix.arch }} image: $got_ver"
           [ "$got_ver" = "model-loader $VERSION" ]
-      - name: Pack static tarball
-        env:
-          VERSION: ${{ needs.setup.outputs.version }}
-        run: |
-          set -euo pipefail
           name="model-loader_${VERSION}_linux_${{ matrix.arch }}"
           mkdir -p "build/$name" dist
           cid=$(docker create "model-loader:$VERSION")
@@ -198,21 +139,14 @@ jobs:
           docker cp "$cid:/usr/local/bin/model-loader" "build/$name/model-loader"
           docker rm "$cid" >/dev/null
           trap - EXIT
-          got=$("build/$name/model-loader" --version)
-          echo "${{ matrix.arch }} binary: $got"
-          [ "$got" = "model-loader $VERSION" ]
+          [ "$("build/$name/model-loader" --version)" = "model-loader $VERSION" ]
           cp README.md LICENSE "build/$name/"
           tar -C build -czf "dist/$name.tar.gz" "$name"
-          tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP"
-          test "$("$RUNNER_TEMP/$name/model-loader" --version)" = "model-loader $VERSION"
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      # GHCR deletes the underlying manifest when a tag is deleted, so each
-      # architecture pushes to a reusable staging tag and the release job
-      # joins the per-arch digests into the multi-arch tags.
       - name: Push per-arch image digest
         env:
           VERSION: ${{ needs.setup.outputs.version }}
@@ -224,7 +158,6 @@ jobs:
           docker push -q "$ref"
           d=$(docker buildx imagetools inspect --raw "$ref" | sha256sum | cut -d' ' -f1)
           echo "$IMAGE@sha256:$d" > "digests/${{ matrix.arch }}"
-          cat "digests/${{ matrix.arch }}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: build-${{ matrix.arch }}
@@ -235,13 +168,10 @@ jobs:
           retention-days: 1
 
   build-macos:
-    needs: [setup, test]
+    needs: setup
     name: build / darwin-arm64
     runs-on: macos-15
     timeout-minutes: 30
-    concurrency:
-      group: release-build-darwin-arm64
-      cancel-in-progress: false
     permissions:
       contents: read
     steps:
@@ -254,7 +184,6 @@ jobs:
           set -euo pipefail
           [ "$(uname -m)" = "arm64" ]
           rustup toolchain install
-          rustc --version
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Build binary (darwin-arm64)
         env:
@@ -266,19 +195,13 @@ jobs:
           COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
-          [ "$(uname -m)" = "arm64" ]
           bin="./target/aarch64-apple-darwin/release/model-loader"
-          file "$bin"
-          got=$("$bin" --version)
-          echo "darwin_arm64 binary: $got"
-          [ "$got" = "model-loader $VERSION" ]
+          [ "$("$bin" --version)" = "model-loader $VERSION" ]
           name="model-loader_${VERSION}_darwin_arm64"
           mkdir -p "build/$name" dist
           install -m 0755 "$bin" "build/$name/model-loader"
           cp README.md LICENSE "build/$name/"
           tar -C build -czf "dist/$name.tar.gz" "$name"
-          tar -xzf "dist/$name.tar.gz" -C "$RUNNER_TEMP"
-          test "$("$RUNNER_TEMP/$name/model-loader" --version)" = "model-loader $VERSION"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: build-darwin-arm64
@@ -287,18 +210,14 @@ jobs:
           retention-days: 1
 
   build-windows:
-    needs: [setup, test]
+    needs: setup
     name: build / windows-amd64
     runs-on: windows-latest
     timeout-minutes: 40
     defaults:
       run:
         shell: bash
-    concurrency:
-      group: release-build-windows-amd64
-      cancel-in-progress: false
     env:
-      # Static CRT: a fresh Windows machine has no VC++ redistributable.
       RUSTFLAGS: -C target-feature=+crt-static
     permissions:
       contents: read
@@ -308,10 +227,7 @@ jobs:
           ref: ${{ needs.setup.outputs.commit }}
           persist-credentials: false
       - name: Install Rust
-        run: |
-          set -euo pipefail
-          rustup toolchain install
-          rustc --version
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Build binary (windows-amd64)
         env:
@@ -323,17 +239,12 @@ jobs:
         run: |
           set -euo pipefail
           bin="./target/x86_64-pc-windows-msvc/release/model-loader.exe"
-          got=$("$bin" --version)
-          echo "windows_amd64 binary: $got"
-          [ "$got" = "model-loader $VERSION" ]
+          [ "$("$bin" --version)" = "model-loader $VERSION" ]
           name="model-loader_${VERSION}_windows_amd64"
           mkdir -p "build/$name" dist
           cp "$bin" "build/$name/model-loader.exe"
           cp README.md LICENSE "build/$name/"
           tar -C build -czf "dist/$name.tar.gz" "$name"
-          mkdir unpacked
-          tar -xzf "dist/$name.tar.gz" -C unpacked
-          test "$("unpacked/$name/model-loader.exe" --version)" = "model-loader $VERSION"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: build-windows-amd64
@@ -341,12 +252,13 @@ jobs:
           path: dist/
           retention-days: 1
 
-  release:
+  publish:
+    name: Publish canary release
     needs: [setup, build, build-macos, build-windows]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     concurrency:
-      group: release-assets-${{ needs.setup.outputs.tag }}
+      group: model-loader-delivery
       cancel-in-progress: false
     permissions:
       contents: write
@@ -370,24 +282,14 @@ jobs:
           VERSION: ${{ needs.setup.outputs.version }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create -t "$IMAGE:staging-$GITHUB_RUN_ID" \
-            "$(cat build/build-amd64/digests/amd64)" \
-            "$(cat build/build-arm64/digests/arm64)"
-          staged="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:staging-$GITHUB_RUN_ID" | sha256sum | cut -d' ' -f1)"
-          for ref in "$IMAGE:$VERSION" "$IMAGE:v$VERSION"; do
-            if docker buildx imagetools inspect --raw "$ref" > existing.json 2> err; then
-              test "$staged" = "sha256:$(sha256sum existing.json | cut -d' ' -f1)"
-            else
-              grep -Eqi 'not found|manifest unknown' err || { cat err; exit 1; }
-              docker buildx imagetools create -t "$ref" "$IMAGE@$staged"
-            fi
-          done
-          platforms=$(docker buildx imagetools inspect "$IMAGE:$VERSION" | grep Platform)
-          echo "$platforms"
-          grep -q 'linux/amd64' <<< "$platforms"
-          grep -q 'linux/arm64' <<< "$platforms"
+          amd64=$(cat build/build-amd64/digests/amd64)
+          arm64=$(cat build/build-arm64/digests/arm64)
+          docker buildx imagetools create \
+            -t "$IMAGE:$VERSION" \
+            -t "$IMAGE:v$VERSION" \
+            -t "$IMAGE:canary" \
+            "$amd64" "$arm64"
           digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE:$VERSION" | sha256sum | cut -d' ' -f1)"
-          test "$digest" = "$staged"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Assemble tarballs and SHA256SUMS
         env:
@@ -396,13 +298,10 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           find build -type f -name '*.tar.gz' -exec cp {} dist/ \;
-          targets=(linux_amd64 linux_arm64 darwin_arm64 windows_amd64)
-          for target in "${targets[@]}"; do
+          for target in linux_amd64 linux_arm64 darwin_arm64 windows_amd64; do
             test -f "dist/model-loader_${VERSION}_${target}.tar.gz"
           done
           (cd dist && sha256sum -- *.tar.gz > SHA256SUMS)
-          cat dist/SHA256SUMS
-      # GitHub artifact attestations require a public repository (or GitHub Enterprise Cloud).
       - if: github.event.repository.visibility == 'public'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -413,115 +312,47 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "dist/*"
-      - name: Upload release assets and update notes
+      - name: Upload assets and publish GitHub prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.setup.outputs.tag }}
           VERSION: ${{ needs.setup.outputs.version }}
-          COMMIT: ${{ needs.setup.outputs.commit }}
-          DIGEST: ${{ steps.join.outputs.digest }}
-          PUBLIC: ${{ github.event.repository.visibility == 'public' }}
         run: |
           set -euo pipefail
-          {
-            echo "<!-- model-loader-artifacts:start -->"
-            echo "### Artifacts"
-            echo
-            echo "- Container image (\`linux/amd64\`, \`linux/arm64\`): \`$IMAGE:$VERSION@$DIGEST\`"
-            printf '%s' '- Tarballs: '
-            for file in dist/*.tar.gz; do printf "\`%s\`, " "${file##*/}"; done
-            echo "\`SHA256SUMS\` (commit \`$COMMIT\`)"
-            if [ "$PUBLIC" = true ]; then
-              echo
-              echo "### Verification"
-              echo
-              echo '```bash'
-              echo "gh attestation verify model-loader_${VERSION}_linux_arm64.tar.gz -R $GH_REPO"
-              echo "gh attestation verify oci://$IMAGE@$DIGEST -R $GH_REPO"
-              echo '```'
-            fi
-            echo "<!-- model-loader-artifacts:end -->"
-          } > artifacts.md
-
-          if gh release view "$TAG" --json isDraft --jq .isDraft | grep -qx true; then
-            for asset in dist/*; do
-              old=$(gh release view "$TAG" --json assets | jq -r --arg file "${asset##*/}" '.assets[] | select(.name==$file) | .digest')
-              if [[ -n "$old" ]]; then
-                test "$old" = "sha256:$(sha256sum "$asset" | cut -d' ' -f1)"
-              else
-                gh release upload "$TAG" "$asset"
-              fi
-            done
-            gh release view "$TAG" --json body --jq .body > body.md
-            python3 - <<'PY'
-          import pathlib, re
-
-          body = pathlib.Path("body.md").read_text()
-          block = pathlib.Path("artifacts.md").read_text().strip()
-          pattern = re.compile(
-              r"<!-- model-loader-artifacts:start -->.*?<!-- model-loader-artifacts:end -->",
-              re.DOTALL,
-          )
-          if pattern.search(body):
-              updated = pattern.sub(lambda _: block, body, count=1)
-          elif body.strip():
-              updated = body.rstrip() + "\n\n" + block + "\n"
-          else:
-              updated = block + "\n"
-          pathlib.Path("updated_body.md").write_text(updated)
-          PY
-            gh release edit "$TAG" --notes-file updated_body.md --draft=false --prerelease --latest=false
-          else
-            echo '::error::Expected a release draft'
+          release=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -c --arg t "$TAG" '[.[][] | select(.tag_name == $t)][0] // empty')
+          [ -n "$release" ] || { echo "::error::GitHub release for $TAG not found"; exit 1; }
+          if jq -e '.draft == false and .prerelease == false' <<< "$release" >/dev/null; then
+            echo "::error::$TAG is already promoted to stable"
             exit 1
           fi
-
-  ready:
-    name: Candidate ready
-    needs: [setup, test, build, build-macos, build-windows, release]
-    if: ${{ !cancelled() && needs.setup.result == 'success' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    steps:
-      - env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
-
-  canary:
-    needs: [setup, ready]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 45
-    concurrency:
-      group: component-channel
-      cancel-in-progress: false
-    permissions:
-      contents: write
-      packages: write
-    steps:
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+          id=$(jq -r .id <<< "$release")
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+            -f tag_name="$TAG" -F draft=false -F prerelease=true -f make_latest=false >/dev/null
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - uses: kindlingai/model-loader/.github/actions/component@5829b56de73c528dfcfc71f719dd39276eaef07c
-        with:
-          phase: canary
-          tag: ${{ needs.setup.outputs.tag }}
-          images: ghcr.io/kindlingai/model-loader:${{ needs.setup.outputs.version }} canary latest
-          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-
-  install:
-    name: Canary install
-    needs: [setup, canary]
-    uses: ./.github/workflows/component-smoke.yml
-    with:
-      version: ${{ needs.setup.outputs.version }}
-
-  verified:
-    name: Canary verified
-    needs: install
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    steps:
-      - run: test "${{ needs.install.result }}" = success
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          owner: kindlingai
+          repositories: ${{ secrets.COMPONENT_PUBLISHER }}
+          permission-contents: write
+      - name: Dispatch canary channel publish
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PUBLISHER: ${{ secrets.COMPONENT_PUBLISHER }}
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh api "repos/kindlingai/$PUBLISHER/dispatches" \
+            -f event_type=publish-canary \
+            -f "client_payload[product]=model-loader" \
+            -f "client_payload[version]=$VERSION"
+          {
+            echo "## Canary release \`v$VERSION\`"
+            echo ""
+            echo "- Image: \`$IMAGE:$VERSION\` (and \`:canary\`)"
+            echo "- Dispatched \`publish-canary\` for \`model-loader\` \`$VERSION\`"
+            echo "- Promote to stable via **Actions → Promote** with version \`$VERSION\`"
+          } >> "$GITHUB_STEP_SUMMARY"

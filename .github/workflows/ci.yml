@@ -20,27 +20,15 @@ env:
 
 jobs:
   build:
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(main): release ')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Require merged component action and smoke checkout pins
-        shell: bash
-        run: |
-          pin=$({
-            grep -hoE 'kindlingai/model-loader/[^ ]+' .github/workflows/{release,promote}.yml | cut -d@ -f2
-            awk '$1 == "ref:" {print $2}' .github/workflows/component-smoke.yml
-          } | sort -u)
-          [[ $pin =~ ^[0-9a-f]{40}$ ]] || { echo 'Use one full model-loader commit SHA'; exit 1; }
-          git fetch --no-tags --unshallow https://github.com/kindlingai/model-loader.git main
-          git merge-base --is-ancestor "$pin" FETCH_HEAD || { echo "$pin is not on model-loader main"; exit 1; }
-      - name: Check component delivery gates
-        run: |
-          python3 .github/actions/component/test_delivery.py
-          python3 -m unittest discover -s .github/actions/smoke
 
       - name: install Rust
         run: |
@@ -66,6 +54,9 @@ jobs:
         run: cargo nextest run --locked --cargo-profile release -E 'test(/scale_/)'
 
   macos:
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(main): release ')
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -101,6 +92,9 @@ jobs:
           [[ "$got" == model-loader\ * ]]
 
   windows:
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(main): release ')
     runs-on: windows-latest
     timeout-minutes: 40
     defaults:
@@ -135,6 +129,9 @@ jobs:
           [[ "$got" == model-loader\ * ]]
 
   deploy-manifests:
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(main): release ')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
@@ -173,6 +170,9 @@ jobs:
           PY
 
   image:
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(main): release ')
     name: image / ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30

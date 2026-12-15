@@ -95,7 +95,19 @@ impl Daemon {
         twins: &HashMap<String, Vec<Twin>>,
         progress: &mut dyn FnMut(i64),
     ) -> Option<Vec<String>> {
-        for t in twins.get(&fm.sha256).into_iter().flatten() {
+        let list = twins.get(&fm.sha256)?;
+        // Prefer twins from revisions scheduled for removal so we can rename
+        // them in place instead of copying bytes.
+        let sel = self.selection();
+        let mut ordered: Vec<&Twin> = list.iter().collect();
+        if !sel.remove.is_empty() && ordered.len() > 1 {
+            ordered.sort_by_key(|t| {
+                !sel.remove
+                    .iter()
+                    .any(|r| r.model == t.mf.model && r.revision == t.mf.revision)
+            });
+        }
+        for t in ordered {
             let tfm = t.fm();
             if tfm.size != fm.size
                 || (t.mf.model == m.name && t.mf.revision == m.revision && tfm.path == fm.path)
@@ -127,12 +139,14 @@ impl Daemon {
                         );
                     }
                 }
-                Ok(sums) => {
+                Ok((sums, moved)) => {
+                    let verb = if moved { "moved" } else { "copied" };
                     logf!(
-                        "model-loader: {}@{} {}: copied {} bytes from {}@{} {} instead of fetching",
+                        "model-loader: {}@{} {}: {} {} bytes from {}@{} {} instead of fetching",
                         m.name,
                         m.revision,
                         fm.path,
+                        verb,
                         fm.size,
                         t.mf.model,
                         t.mf.revision,
@@ -152,12 +166,58 @@ impl Daemon {
         fm: &FileManifest,
         t: &Twin,
         progress: &mut dyn FnMut(i64),
-    ) -> Result<Vec<String>, Error> {
+    ) -> Result<(Vec<String>, bool), Error> {
         let tfm = t.fm();
-        // Marked as being written, so eviction and retiring leave the twin
-        // alone; checked whole only after, so one evicted just before is
+        let from = RevisionRef::new(t.mf.model.clone(), t.mf.revision.clone());
+        // When the twin's revision is queued for [[remove]] and nothing else
+        // selects or reads this file, move it directly via rename(2) instead of
+        // copying bytes.
+        let move_claim = {
+            let _pin = lock(&self.pin_mu);
+            let removing = self
+                .selection()
+                .remove
+                .iter()
+                .any(|r| r.model == t.mf.model && r.revision == t.mf.revision);
+            if removing && !self.selected_exactly(&t.mf.model, &t.mf.revision) {
+                self.try_take_for_move(&t.mf.model, &t.mf.revision, tfm)
+            } else {
+                None
+            }
+        };
+        if let Some((reclaim, _dedup)) = move_claim {
+            if !self.store.has_manifest(&t.mf.model, &t.mf.revision) {
+                return Err(not_held());
+            }
+            let rs = self.rev_state(&t.mf).map_err(|e| io_err(&e))?;
+            let (whole, _) = rs.whole(tfm);
+            if !whole {
+                return Err(not_held());
+            }
+            match self
+                .store
+                .move_file(&m.name, &m.revision, fm, &from, &tfm.path)
+            {
+                Ok(()) => {
+                    let sums = self.reused_sums(m, fm, t, &rs)?;
+                    rs.evict_segments(tfm, &[[0, tfm.num_segments()]]);
+                    let _ = self.store.save_state(&rs);
+                    progress(fm.size);
+                    return Ok((sums, true));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(not_held());
+                }
+                Err(_) => {
+                    // Cross-device rename or platform restriction: fall back to copy.
+                    drop(reclaim);
+                }
+            }
+        }
+        // Marked as being read for dedup, so eviction and retiring leave the
+        // twin alone; checked whole only after, so one evicted just before is
         // seen.
-        let _writing = self.writing_blocking(&t.mf.model, &t.mf.revision, tfm);
+        let _dedup = self.dedup_blocking(&t.mf.model, &t.mf.revision, tfm);
         // Retired since twins read it: rev_state would cache an empty state
         // for it, which a later download of the same revision would use.
         if !self.store.has_manifest(&t.mf.model, &t.mf.revision) {
@@ -168,7 +228,6 @@ impl Daemon {
         if !whole {
             return Err(not_held());
         }
-        let from = RevisionRef::new(t.mf.model.clone(), t.mf.revision.clone());
         self.store
             .copy_file(
                 &ctx.cancel,
@@ -188,7 +247,7 @@ impl Daemon {
         if !whole || now != lost {
             return Err(not_held());
         }
-        Ok(sums)
+        Ok((sums, false))
     }
 
     /// The sha256 of each of fm's segments, the copy of t having just been

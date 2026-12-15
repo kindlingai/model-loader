@@ -7,7 +7,10 @@ use super::Daemon;
 use super::testutil::*;
 use crate::catalog::{Pieces, Removal, Selection};
 use crate::request::{self, Request};
-use crate::server::{REMOVAL_BLOCKED, REMOVAL_REMOVED, STATE_READY};
+use crate::server::{
+    BLOCK_DEDUP_COPY, BLOCK_PINNED, BLOCK_RECONCILING, BLOCK_REQUESTED, BLOCK_SERVING_PEER,
+    REMOVAL_BLOCKED, REMOVAL_REMOVED, STATE_READY,
+};
 use crate::store::Store;
 
 fn removal(id: &str, model: &str) -> Removal {
@@ -121,6 +124,7 @@ async fn purge_waits_for_selection_requests_and_use() {
         let (d, _r) = node(&st, &["held"], sel, rm());
         d.purge_pass().await;
         assert_eq!(states(&d)[0].1, REMOVAL_BLOCKED);
+        assert_eq!(d.status().removals[0].reason, BLOCK_PINNED);
         assert!(st.has_manifest("held", "r1"));
     }
 
@@ -141,6 +145,7 @@ async fn purge_waits_for_selection_requests_and_use() {
         .expect("put");
     d.purge_pass().await;
     assert_eq!(states(&d)[0].1, REMOVAL_BLOCKED);
+    assert_eq!(d.status().removals[0].reason, BLOCK_REQUESTED);
 
     // A reader holds a segment.
     let (d, _r) = node(&st, &["held"], Selection::default(), rm());
@@ -148,18 +153,28 @@ async fn purge_waits_for_selection_requests_and_use() {
     let reading = d.begin_use("held", "r1", &fm, 0, 8);
     d.purge_pass().await;
     assert_eq!(states(&d)[0].1, REMOVAL_BLOCKED);
+    assert_eq!(d.status().removals[0].reason, BLOCK_SERVING_PEER);
     assert!(st.has_manifest("held", "r1"));
 
-    // A reconcile pass is running.
+    // A dedup copy is reading the file.
     drop(reading);
+    let copying = d.dedup_blocking("held", "r1", &fm);
+    d.purge_pass().await;
+    assert_eq!(states(&d)[0].1, REMOVAL_BLOCKED);
+    assert_eq!(d.status().removals[0].reason, BLOCK_DEDUP_COPY);
+    drop(copying);
+
+    // A reconcile pass is running.
     let running = d.begin_reconcile("held", "r1").expect("not being removed");
     d.purge_pass().await;
     assert_eq!(states(&d)[0].1, REMOVAL_BLOCKED);
+    assert_eq!(d.status().removals[0].reason, BLOCK_RECONCILING);
     drop(running);
 
     // Nothing wants or uses it any more.
     d.purge_pass().await;
     assert_eq!(states(&d)[0].1, REMOVAL_REMOVED);
+    assert_eq!(d.status().removals[0].reason, "");
     assert!(gone(&st, "held"));
 }
 

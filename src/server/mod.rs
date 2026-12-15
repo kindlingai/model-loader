@@ -210,6 +210,14 @@ pub struct RemovalStatus {
     /// removed|blocked|error.
     #[serde(deserialize_with = "nullable")]
     pub state: String,
+    /// When `state` is `blocked`, why the revision stays: `pinned`,
+    /// `requested`, `dedup_copy`, `reconciling`, or `serving_peer`.
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "nullable"
+    )]
+    pub reason: String,
 }
 
 /// Nothing of the revision is held: removed now, or absent already.
@@ -218,6 +226,17 @@ pub const REMOVAL_REMOVED: &str = "removed";
 pub const REMOVAL_BLOCKED: &str = "blocked";
 /// Deleting failed; the next pass retries.
 pub const REMOVAL_ERROR: &str = "error";
+
+/// Removal blocked because `selection.toml` still selects the revision.
+pub const BLOCK_PINNED: &str = "pinned";
+/// Removal blocked because a local consumer request pins the revision.
+pub const BLOCK_REQUESTED: &str = "requested";
+/// Removal blocked while unchanged files are copied into another revision.
+pub const BLOCK_DEDUP_COPY: &str = "dedup_copy";
+/// Removal blocked while a download, verify, or reclaim pass runs on the revision.
+pub const BLOCK_RECONCILING: &str = "reconciling";
+/// Removal blocked while serving segments of the revision to a peer.
+pub const BLOCK_SERVING_PEER: &str = "serving_peer";
 
 /// A node's disk budget, free-space floor, and use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

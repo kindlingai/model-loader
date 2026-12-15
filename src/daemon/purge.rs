@@ -8,21 +8,17 @@
 
 use std::sync::Arc;
 
-use super::reserve::{InUse, ReclaimGuard, revision_in_use_locked, use_key};
+use super::reserve::{InUse, RECONCILE_USE, ReclaimGuard, revision_block_reason_locked, use_key};
 use super::{Daemon, blocking, lock};
 use crate::catalog::Removal;
 use crate::catalog::gofmt::os_error;
 use crate::logf;
 use crate::server::{
-    HeldStatus, REMOVAL_BLOCKED, REMOVAL_ERROR, REMOVAL_REMOVED, RemovalStatus, STATE_PARTIAL,
-    STATE_READY,
+    BLOCK_PINNED, BLOCK_RECONCILING, BLOCK_REQUESTED, HeldStatus, REMOVAL_BLOCKED, REMOVAL_ERROR,
+    REMOVAL_REMOVED, RemovalStatus, STATE_PARTIAL, STATE_READY,
 };
 use crate::store::RevisionRef;
 use crate::want;
-
-/// Chunk index `begin_reconcile` passes to [`use_key`] to mark a revision's
-/// reconcile pass as running.
-const RECONCILE_USE: i64 = -2;
 
 impl Daemon {
     /// Acts on every `[[remove]]` entry of the selection and publishes how
@@ -33,11 +29,15 @@ impl Daemon {
         let Ok(out) = blocking(move || {
             sel.remove
                 .iter()
-                .map(|r| RemovalStatus {
-                    id: r.id.clone(),
-                    model: r.model.clone(),
-                    revision: r.revision.clone(),
-                    state: d.purge_one(r).to_string(),
+                .map(|r| {
+                    let (state, reason) = d.purge_one(r);
+                    RemovalStatus {
+                        id: r.id.clone(),
+                        model: r.model.clone(),
+                        revision: r.revision.clone(),
+                        state: state.to_string(),
+                        reason: reason.to_string(),
+                    }
                 })
                 .collect::<Vec<_>>()
         })
@@ -54,13 +54,15 @@ impl Daemon {
     }
 
     /// Deletes one revision unless something wants or uses it. Blocking.
-    fn purge_one(&self, r: &Removal) -> &'static str {
+    /// Returns `(state, reason)`.
+    fn purge_one(&self, r: &Removal) -> (&'static str, &'static str) {
         let key = want::key(&r.model, &r.revision);
         let _purging = {
             // `pin_mu` orders this check against selection reloads and request
             // changes; the revision key in `reclaiming` then keeps new fetches
             // and writers out while the files go.
             let _pin = lock(&self.pin_mu);
+            let sel = self.selection();
             let catalog = self.catalog();
             self.prune_expired_requests_locked();
             // If the catalog no longer names this revision and the operator's
@@ -70,8 +72,9 @@ impl Daemon {
                 .models
                 .iter()
                 .any(|m| m.name == r.model && m.revision == r.revision);
+            let pinned_by_sel = self.selection_names_exactly(&catalog, &sel, &r.model, &r.revision);
             if !in_catalog
-                && !self.selection_names_exactly(&catalog, &self.selection(), &r.model, &r.revision)
+                && !pinned_by_sel
                 && let Some(reqs) = &self.requests
             {
                 let pruned = reqs.prune(|req| {
@@ -92,13 +95,19 @@ impl Daemon {
                     }
                 }
             }
+            if pinned_by_sel {
+                return (REMOVAL_BLOCKED, BLOCK_PINNED);
+            }
             if self.selected_exactly(&r.model, &r.revision) {
-                return REMOVAL_BLOCKED;
+                return (REMOVAL_BLOCKED, BLOCK_REQUESTED);
             }
             let mut s = lock(&self.serving.state);
             let rr = RevisionRef::new(&r.model, &r.revision);
-            if revision_in_use_locked(&s.counts, &rr) || !s.reclaiming.insert(key.clone()) {
-                return REMOVAL_BLOCKED;
+            if let Some(reason) = revision_block_reason_locked(&s.counts, &rr) {
+                return (REMOVAL_BLOCKED, reason);
+            }
+            if !s.reclaiming.insert(key.clone()) {
+                return (REMOVAL_BLOCKED, BLOCK_RECONCILING);
             }
             ReclaimGuard::new(self.serving.clone(), key.clone())
         };
@@ -124,7 +133,7 @@ impl Daemon {
                         r.revision
                     );
                 }
-                REMOVAL_REMOVED
+                (REMOVAL_REMOVED, "")
             }
             Err(e) => {
                 logf!(
@@ -133,7 +142,7 @@ impl Daemon {
                     r.revision,
                     os_error(&e)
                 );
-                REMOVAL_ERROR
+                (REMOVAL_ERROR, "")
             }
         }
     }
@@ -161,7 +170,7 @@ impl Daemon {
 
     /// Whether the selection or a consumer request wants exactly
     /// `model@revision`.
-    fn selected_exactly(&self, model: &str, revision: &str) -> bool {
+    pub(super) fn selected_exactly(&self, model: &str, revision: &str) -> bool {
         let sel = self.selection();
         let (sel, _) = self.with_requests(&sel);
         let catalog = self.catalog();

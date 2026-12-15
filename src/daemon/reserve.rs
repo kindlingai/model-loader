@@ -513,6 +513,62 @@ impl Daemon {
         }
     }
 
+    /// Marks `fm`'s file as being read for dedup reuse from a blocking thread,
+    /// waiting if a reclaim or unlink is currently operating on that file.
+    pub(super) fn dedup_blocking(&self, model: &str, revision: &str, fm: &FileManifest) -> InUse {
+        let fk = use_key(model, revision, &fm.path, FILE_USE);
+        let dk = use_key(model, revision, &fm.path, DEDUP_USE);
+        let rk = want::key(model, revision);
+        let mut s = lock(&self.serving.state);
+        while s.reclaiming.contains(&fk) || s.reclaiming.contains(&rk) {
+            s = self
+                .serving
+                .reclaim_cv
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *s.counts.entry(dk.clone()).or_insert(0) += 1;
+        InUse {
+            serving: self.serving.clone(),
+            keys: vec![dk],
+        }
+    }
+
+    /// Claims exclusive reclaim+dedup ownership of `fm` in `model@revision`
+    /// for an instant rename when no reader, writer, or reconcile pass holds it.
+    pub(super) fn try_take_for_move(
+        &self,
+        model: &str,
+        revision: &str,
+        fm: &FileManifest,
+    ) -> Option<(ReclaimGuard, InUse)> {
+        let fk = use_key(model, revision, &fm.path, FILE_USE);
+        let dk = use_key(model, revision, &fm.path, DEDUP_USE);
+        let rk = want::key(model, revision);
+        let file_prefix = format!("{rk}\x00{}\x00", fm.path);
+        let reconcile_key = use_key(model, revision, "", RECONCILE_USE);
+        let mut s = lock(&self.serving.state);
+        if s.reclaiming.contains(&fk) || s.reclaiming.contains(&rk) {
+            return None;
+        }
+        if s.counts.get(&reconcile_key).copied().unwrap_or(0) > 0
+            || s.counts
+                .iter()
+                .any(|(k, n)| *n > 0 && k.starts_with(&file_prefix))
+        {
+            return None;
+        }
+        s.reclaiming.insert(fk.clone());
+        *s.counts.entry(dk.clone()).or_insert(0) += 1;
+        Some((
+            ReclaimGuard::new(self.serving.clone(), fk),
+            InUse {
+                serving: self.serving.clone(),
+                keys: vec![dk],
+            },
+        ))
+    }
+
     /// Marks the chunks of the segments `segs` marks of `fm` in use.
     pub(super) fn use_segments(
         &self,
@@ -558,6 +614,10 @@ impl Daemon {
 
 /// Chunk index passed to [`use_key`] to mark a whole file as being written.
 pub(super) const FILE_USE: i64 = -1;
+/// Chunk index passed to [`use_key`] to mark a revision's reconcile pass.
+pub(super) const RECONCILE_USE: i64 = -2;
+/// Chunk index passed to [`use_key`] to mark a file being copied/moved by dedup.
+pub(super) const DEDUP_USE: i64 = -3;
 
 pub(super) fn use_key(model: &str, revision: &str, path: &str, chunk: i64) -> String {
     format!("{}\x00{path}\x00{chunk}", want::key(model, revision))
@@ -571,7 +631,7 @@ pub(super) fn in_use_locked(counts: &HashMap<String, i64>, v: &Victim) -> bool {
             .copied()
             .unwrap_or(0)
     };
-    n(v.chunk as i64) > 0 || n(FILE_USE) > 0
+    n(v.chunk as i64) > 0 || n(FILE_USE) > 0 || n(DEDUP_USE) > 0
 }
 
 /// The chunks of `fm` currently being served or fetched.
@@ -588,10 +648,35 @@ pub(super) fn chunks_in_use_locked(
         .collect()
 }
 
-/// Whether anything of `r` is currently being served or written.
-pub(super) fn revision_in_use_locked(counts: &HashMap<String, i64>, r: &RevisionRef) -> bool {
+/// Why `r` is currently in use, if any reader, dedup copy, or reconcile pass holds it.
+pub(super) fn revision_block_reason_locked(
+    counts: &HashMap<String, i64>,
+    r: &RevisionRef,
+) -> Option<&'static str> {
     let prefix = format!("{}\x00", want::key(&r.model, &r.revision));
-    counts.iter().any(|(k, n)| *n > 0 && k.starts_with(&prefix))
+    let (mut serve, mut dedup, mut reconcile) = (false, false, false);
+    for (k, n) in counts {
+        if *n <= 0 || !k.starts_with(&prefix) {
+            continue;
+        }
+        match k
+            .rsplit_once('\x00')
+            .and_then(|(_, c)| c.parse::<i64>().ok())
+        {
+            Some(DEDUP_USE) => dedup = true,
+            Some(RECONCILE_USE | FILE_USE) => reconcile = true,
+            _ => serve = true,
+        }
+    }
+    if serve {
+        Some(server::BLOCK_SERVING_PEER)
+    } else if dedup {
+        Some(server::BLOCK_DEDUP_COPY)
+    } else if reconcile {
+        Some(server::BLOCK_RECONCILING)
+    } else {
+        None
+    }
 }
 
 impl server::UseTracker for Daemon {

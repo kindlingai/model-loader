@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.4](https://github.com/kindlingai/model-loader/compare/v0.3.3...v0.3.4) (2026-12-15)
+
+
+### Features
+
+* move dedup twins from removing revisions and report removal block reasons ([#100](https://github.com/kindlingai/model-loader/issues/100)) ([6192141](https://github.com/kindlingai/model-loader/commit/6192141b96f40fdf7eb8c055f49257529b4c3520))
+
+
+### Bug Fixes
+
+* **ci:** simplify model-loader release/promote and remove shared smoke actions ([#97](https://github.com/kindlingai/model-loader/issues/97)) ([9b94f35](https://github.com/kindlingai/model-loader/commit/9b94f35721ee723f7812eb91ee4882e12fc06c02))
+* support request TTL leases and prune orphaned pins on purge ([#99](https://github.com/kindlingai/model-loader/issues/99)) ([bc9ce10](https://github.com/kindlingai/model-loader/commit/bc9ce106dd982e9809e43eee073c37053b65db74))
+
 ## [0.3.3](https://github.com/kindlingai/model-loader/compare/v0.3.2...v0.3.3) (2026-12-15)
 
 

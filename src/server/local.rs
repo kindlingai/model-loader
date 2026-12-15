@@ -229,6 +229,22 @@ impl Local {
                 StatusCode::BAD_REQUEST,
             );
         }
+        let ttl = r.query_get("ttl");
+        if !ttl.is_empty() {
+            let d = match parse_duration(&ttl) {
+                Ok(d) if d > 0 => d as u64,
+                _ => {
+                    return Reply::error(
+                        "ttl: want a positive duration such as 5m",
+                        StatusCode::BAD_REQUEST,
+                    );
+                }
+            };
+            let secs = d.div_ceil(1_000_000_000).min(u64::from(u32::MAX));
+            if req.ttl_seconds == 0 {
+                req.ttl_seconds = secs;
+            }
+        }
         req.name = name;
         let reqs = self.reqs.clone();
         match tokio::task::spawn_blocking(move || reqs.put_request(req)).await {

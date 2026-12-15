@@ -155,3 +155,23 @@ async fn wait_duration_overflow_is_400() {
     .await;
     assert_eq!(r.status, 400);
 }
+
+#[tokio::test]
+async fn put_request_ttl_query_param() {
+    let (h, _rx) = local();
+    let (addr, _stop) = start(h).await;
+    let body = br#"{"model":"m"}"#;
+    let r = send(addr, "PUT", "/requests/x?ttl=5m", &[], body).await;
+    assert_eq!(r.status, 200);
+    let st: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(st["ttl_seconds"], 300);
+
+    for bad in [
+        "/requests/x?ttl=0s",
+        "/requests/x?ttl=-5s",
+        "/requests/x?ttl=nope",
+    ] {
+        let r = send(addr, "PUT", bad, &[], body).await;
+        assert_eq!(r.status, 400, "bad ttl {bad}");
+    }
+}

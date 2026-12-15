@@ -152,16 +152,24 @@ impl Daemon {
                 "this node takes no requests".to_string(),
             ));
         };
-        request::resolve(&self.catalog(), &mut r)?;
         // Under pin_mu, so an eviction under way either sees this request's
         // pins or is over before the request is acknowledged.
-        let saved = {
+        let (saved, changed) = {
             let _pin = lock(&self.pin_mu);
-            reqs.put(r)
-        }?;
-        self.kick();
-        self.notify();
-        Ok(self.request_status_of(saved))
+            let same = reqs
+                .get(&r.name)
+                .is_some_and(|old| old.pieces == r.pieces && old.priority == r.priority);
+            if !same {
+                request::resolve(&self.catalog(), &mut r)?;
+            }
+            (reqs.put(r)?, !same)
+        };
+        let status = self.request_status_of(saved);
+        if changed || status.state != STATE_READY {
+            self.kick();
+            self.notify();
+        }
+        Ok(status)
     }
 
     /// Returns the status of a named local request, if present.
@@ -205,6 +213,40 @@ impl Daemon {
             .await
             .ok()
             .flatten()
+    }
+
+    /// Removes expired leased requests. Caller must hold `pin_mu`.
+    pub(super) fn prune_expired_requests_locked(&self) -> usize {
+        let Some(reqs) = &self.requests else {
+            return 0;
+        };
+        let now = OffsetDateTime::now_utc();
+        let pruned = reqs.prune(|r| r.expired_at(now));
+        if !pruned.is_empty() {
+            let mut needs = lock(&self.needs);
+            for (name, model, revision) in &pruned {
+                needs.remove(name);
+                logf!(
+                    "model-loader: pruned expired request {} ({}@{})",
+                    name,
+                    model,
+                    revision
+                );
+            }
+        }
+        pruned.len()
+    }
+
+    /// Prunes expired local requests under `pin_mu`.
+    pub fn prune_expired_requests(&self) -> usize {
+        let n = {
+            let _pin = lock(&self.pin_mu);
+            self.prune_expired_requests_locked()
+        };
+        if n > 0 {
+            self.notify();
+        }
+        n
     }
 
     /// Deletes a named local request and evicts its cached resolved need.

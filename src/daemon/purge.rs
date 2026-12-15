@@ -61,6 +61,37 @@ impl Daemon {
             // changes; the revision key in `reclaiming` then keeps new fetches
             // and writers out while the files go.
             let _pin = lock(&self.pin_mu);
+            let catalog = self.catalog();
+            self.prune_expired_requests_locked();
+            // If the catalog no longer names this revision and the operator's
+            // own selection does not pin it, any leftover non-leased local
+            // request for it is orphaned and must not block explicit removal.
+            let in_catalog = catalog
+                .models
+                .iter()
+                .any(|m| m.name == r.model && m.revision == r.revision);
+            if !in_catalog
+                && !self.selection_names_exactly(&catalog, &self.selection(), &r.model, &r.revision)
+                && let Some(reqs) = &self.requests
+            {
+                let pruned = reqs.prune(|req| {
+                    req.ttl_seconds == 0
+                        && req.model == r.model
+                        && (req.revision == r.revision || req.revision.is_empty())
+                });
+                if !pruned.is_empty() {
+                    let mut needs = lock(&self.needs);
+                    for (name, model, revision) in &pruned {
+                        needs.remove(name);
+                        logf!(
+                            "model-loader: pruned orphaned request {} for removed {}@{}",
+                            name,
+                            model,
+                            revision
+                        );
+                    }
+                }
+            }
             if self.selected_exactly(&r.model, &r.revision) {
                 return REMOVAL_BLOCKED;
             }
@@ -107,13 +138,15 @@ impl Daemon {
         }
     }
 
-    /// Whether the selection or a consumer request wants exactly
-    /// `model@revision`.
-    fn selected_exactly(&self, model: &str, revision: &str) -> bool {
-        let sel = self.selection();
-        let (sel, _) = self.with_requests(&sel);
-        let catalog = self.catalog();
-        let (wants, _) = want::from_selection(&catalog, &sel);
+    /// Whether `sel` alone (without local consumer requests) selects `model@revision`.
+    fn selection_names_exactly(
+        &self,
+        catalog: &crate::catalog::Catalog,
+        sel: &crate::catalog::Selection,
+        model: &str,
+        revision: &str,
+    ) -> bool {
+        let (wants, _) = want::from_selection(catalog, sel);
         wants
             .iter()
             .any(|w| w.model.name == model && w.model.revision == revision)
@@ -124,6 +157,15 @@ impl Daemon {
                         || (p.revision.is_empty()
                             && !catalog.models.iter().any(|m| m.name == model)))
             })
+    }
+
+    /// Whether the selection or a consumer request wants exactly
+    /// `model@revision`.
+    fn selected_exactly(&self, model: &str, revision: &str) -> bool {
+        let sel = self.selection();
+        let (sel, _) = self.with_requests(&sel);
+        let catalog = self.catalog();
+        self.selection_names_exactly(&catalog, &sel, model, revision)
     }
 
     /// Marks a reconcile pass of `model@revision` as running, or returns

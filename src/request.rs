@@ -33,6 +33,8 @@ pub struct Request {
     /// Orders requests that compete for transfers: a higher one starts
     /// first. Zero, the default, is the selection file's priority.
     pub priority: i64,
+    /// Optional lease duration in seconds from `updated`; zero means no expiry.
+    pub ttl_seconds: u64,
     /// When the request was first put.
     pub created: OffsetDateTime,
     /// When the request was last put.
@@ -45,6 +47,7 @@ impl Default for Request {
             name: String::new(),
             pieces: Pieces::default(),
             priority: 0,
+            ttl_seconds: 0,
             created: gotime::ZERO,
             updated: gotime::ZERO,
         }
@@ -79,11 +82,17 @@ struct RequestOut<'a> {
     ranges: &'a [FileRanges],
     #[serde(skip_serializing_if = "is_zero")]
     priority: i64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    ttl_seconds: u64,
     created: String,
     updated: String,
 }
 
 fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -97,6 +106,7 @@ impl Serialize for Request {
             exclude: &self.pieces.exclude,
             ranges: &self.pieces.ranges,
             priority: self.priority,
+            ttl_seconds: self.ttl_seconds,
             created: gotime::format(&self.created),
             updated: gotime::format(&self.updated),
         }
@@ -122,6 +132,8 @@ struct RequestIn {
     ranges: Vec<FileRanges>,
     #[serde(default, deserialize_with = "crate::catalog::nullable")]
     priority: i64,
+    #[serde(default, deserialize_with = "crate::catalog::nullable")]
+    ttl_seconds: u64,
     #[serde(default, deserialize_with = "gotime::deserialize_nullable")]
     created: Option<OffsetDateTime>,
     #[serde(default, deserialize_with = "gotime::deserialize_nullable")]
@@ -130,7 +142,16 @@ struct RequestIn {
 
 /// The top-level fields of a request's JSON.
 const FIELDS: &[&str] = &[
-    "name", "model", "revision", "include", "exclude", "ranges", "priority", "created", "updated",
+    "name",
+    "model",
+    "revision",
+    "include",
+    "exclude",
+    "ranges",
+    "priority",
+    "ttl_seconds",
+    "created",
+    "updated",
 ];
 
 impl<'de> Deserialize<'de> for Request {
@@ -146,6 +167,7 @@ impl<'de> Deserialize<'de> for Request {
                 ranges: r.ranges,
             },
             priority: r.priority,
+            ttl_seconds: r.ttl_seconds,
             created: r.created.unwrap_or(gotime::ZERO),
             updated: r.updated.unwrap_or(gotime::ZERO),
         })
@@ -153,6 +175,14 @@ impl<'de> Deserialize<'de> for Request {
 }
 
 impl Request {
+    /// Whether this request's lease has elapsed by `now`.
+    pub fn expired_at(&self, now: OffsetDateTime) -> bool {
+        if self.ttl_seconds == 0 {
+            return false;
+        }
+        let secs = self.ttl_seconds.min(i64::MAX as u64 / 2) as i64;
+        now >= self.updated + time::Duration::seconds(secs)
+    }
     /// Decodes a request body as the local API does: exactly one JSON
     /// value, unknown fields an error (`json: unknown field "x"`), anything
     /// but white space after the value `more than one JSON value`, and an
@@ -430,6 +460,40 @@ impl Registry {
         reqs.remove(name);
         sync_dir(&self.dir).map_err(|e| Error::Other(format!("release request {name}: {e}")))?;
         Ok(true)
+    }
+
+    /// Removes every request for which `drop_if` returns true, returning their
+    /// `(name, model, revision)` tuples. Failures to remove a file keep that
+    /// request in memory so a later pass can retry.
+    pub fn prune<F: FnMut(&Request) -> bool>(
+        &self,
+        mut drop_if: F,
+    ) -> Vec<(String, String, String)> {
+        let mut reqs = self.lock();
+        let victims: Vec<(String, String, String)> = reqs
+            .values()
+            .filter(|r| drop_if(r))
+            .map(|r| (r.name.clone(), r.model.clone(), r.revision.clone()))
+            .collect();
+        let mut removed = Vec::new();
+        for (name, model, revision) in victims {
+            let path = self.dir.join(format!("{name}.json"));
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    reqs.remove(&name);
+                    removed.push((name, model, revision));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    reqs.remove(&name);
+                    removed.push((name, model, revision));
+                }
+                Err(_) => {}
+            }
+        }
+        if !removed.is_empty() {
+            let _ = sync_dir(&self.dir);
+        }
+        removed
     }
 
     /// Every request, highest priority first, then by name.

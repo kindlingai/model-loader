@@ -327,7 +327,7 @@ jobs:
             exit 1
           fi
           id=$(jq -r .id <<< "$release")
-          gh release upload "$TAG" dist/* --clobber
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
             -f tag_name="$TAG" -F draft=false -F prerelease=true -f make_latest=false >/dev/null
       - id: app-token

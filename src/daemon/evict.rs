@@ -25,8 +25,8 @@ use futures_util::future::join_all;
 use super::peer::AVAILABILITY_TIMEOUT;
 use super::requests::resolve_each;
 use super::reserve::{
-    FILE_USE, InUse, ReclaimGuard, chunks_in_use_locked, in_use_locked, revision_in_use_locked,
-    use_key,
+    DEDUP_USE, FILE_USE, InUse, ReclaimGuard, chunks_in_use_locked, in_use_locked,
+    revision_block_reason_locked, use_key,
 };
 use super::{Daemon, Error, blocking, io_err, lock};
 use crate::catalog::Model;
@@ -193,9 +193,13 @@ impl Daemon {
                 }
                 let saved_held = saved.view(fm, |fs| fs.segments_done.clone());
                 let fk = use_key(&mf.model, &mf.revision, &fm.path, FILE_USE);
+                let dk = use_key(&mf.model, &mf.revision, &fm.path, DEDUP_USE);
                 let work = {
                     let mut s = lock(&self.serving.state);
-                    if s.counts.get(&fk).copied().unwrap_or(0) > 0 || s.reclaiming.contains(&fk) {
+                    if s.counts.get(&fk).copied().unwrap_or(0) > 0
+                        || s.counts.get(&dk).copied().unwrap_or(0) > 0
+                        || s.reclaiming.contains(&fk)
+                    {
                         None
                     } else {
                         let busy = chunks_in_use_locked(&s.counts, &mf, fm);
@@ -550,9 +554,13 @@ impl Daemon {
             // unlink via `reclaiming` rather than holding `self.serving`.
             if *last {
                 let fk = use_key(&v.mf.model, &v.mf.revision, &fm.path, FILE_USE);
+                let dk = use_key(&v.mf.model, &v.mf.revision, &fm.path, DEDUP_USE);
                 let reclaim = {
                     let mut s = lock(&self.serving.state);
-                    if s.counts.get(&fk).copied().unwrap_or(0) == 0 && !s.reclaiming.contains(&fk) {
+                    if s.counts.get(&fk).copied().unwrap_or(0) == 0
+                        && s.counts.get(&dk).copied().unwrap_or(0) == 0
+                        && !s.reclaiming.contains(&fk)
+                    {
                         s.reclaiming.insert(fk.clone());
                         Some(ReclaimGuard::new(self.serving.clone(), fk))
                     } else {
@@ -659,7 +667,7 @@ impl Daemon {
         // Check `self.serving` briefly and drop it before removing files on disk:
         // all segments are evicted and `pin_mu` prevents new local pins, while
         // `state_load_mu` prevents concurrent `rev_state` resurrection.
-        if revision_in_use_locked(&lock(&self.serving.state).counts, r) {
+        if revision_block_reason_locked(&lock(&self.serving.state).counts, r).is_some() {
             return;
         }
         let paths: Vec<&str> = mf.files.iter().map(|fm| fm.path.as_str()).collect();

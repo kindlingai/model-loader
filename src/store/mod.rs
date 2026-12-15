@@ -698,6 +698,34 @@ impl Store {
             .map_err(|e| osx::wrap("sync", osx::path_err("sync", &dst_path, e)))
     }
 
+    /// Moves `path` from revision `from` into `fm`'s place in `model@revision`
+    /// via an atomic filesystem rename, syncing the destination parent directory.
+    pub fn move_file(
+        &self,
+        model: &str,
+        revision: &str,
+        fm: &FileManifest,
+        from: &RevisionRef,
+        path: &str,
+    ) -> io::Result<()> {
+        let src_path = self.checked_file_path(&from.model, &from.revision, path)?;
+        let md = std::fs::symlink_metadata(&src_path)
+            .map_err(|e| osx::path_err("lstat", &src_path, e))?;
+        if !md.file_type().is_file() || md.len() as i64 != fm.size {
+            return Err(osx::other(format!(
+                "{}@{} {path}: not a regular file of {} bytes",
+                from.model, from.revision, fm.size
+            )));
+        }
+        let dst_path = self.checked_file_path(model, revision, &fm.path)?;
+        let dst_dir = osx::dir_of(&dst_path);
+        osx::mkdir_all(&dst_dir)?;
+        #[cfg(windows)]
+        let _ = osx::remove_if_exists(&dst_path);
+        osx::rename(&src_path, &dst_path)?;
+        osx::sync_dir(&dst_dir)
+    }
+
     /// Durably copies the side-file segment hashes of `path` in `from` to
     /// `fm`'s side file in `model@revision` via atomic temp+sync+rename+dir-sync.
     pub fn copy_segment_hashes(

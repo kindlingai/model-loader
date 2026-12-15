@@ -316,3 +316,78 @@ async fn dedup_twin_repaired_during_copy() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dedup_moves_from_removing_revision() {
+    let _c = chunk1();
+    let shared = pattern(300_000, b'w');
+    let (ts_a, _) = counting_wan_server(&[("w.bin", &shared)]).await;
+    let (ts_b, counts_b) = counting_wan_server(&[("w.bin", &shared), ("README.md", b"b")]).await;
+    let m_a = wan_model("a", &ts_a.url);
+    let m_b = wan_model("b", &ts_b.url);
+
+    let (_dir, st) = temp_store();
+    let mut c = config(
+        "root-1",
+        &["root"],
+        &st,
+        vec![m_a.clone()],
+        wanted(&["a"]),
+        static_peers(&[]),
+    );
+    c.dedup = true;
+    let d = Daemon::new(c);
+    d.reconcile(&bg()).await.expect("reconcile a");
+
+    #[cfg(unix)]
+    let orig_id = {
+        let md = std::fs::metadata(st.file_path("a", "r1", "w.bin")).expect("stat a");
+        (md.dev(), md.ino())
+    };
+
+    // Switch to b while a is queued for [[remove]]: dedup should rename w.bin
+    // directly instead of copying bytes, leaving a ready to purge immediately.
+    let mut c2 = config(
+        "root-1",
+        &["root"],
+        &st,
+        vec![m_b.clone()],
+        crate::catalog::Selection {
+            wanted: vec!["b".into()],
+            remove: vec![crate::catalog::Removal {
+                id: "aaaaaaaaaaaa".into(),
+                model: "a".into(),
+                revision: "r1".into(),
+            }],
+            ..crate::catalog::Selection::default()
+        },
+        static_peers(&[]),
+    );
+    c2.dedup = true;
+    let d = Daemon::new(c2);
+    d.reconcile(&bg()).await.expect("reconcile b");
+
+    assert_eq!(get_count(&counts_b, "w.bin"), 0, "w.bin must be reused");
+    assert_eq!(get_count(&counts_b, "README.md"), 1);
+    assert_eq!(
+        std::fs::read(st.file_path("b", "r1", "w.bin")).unwrap(),
+        shared
+    );
+    assert!(
+        !std::path::Path::new(&st.file_path("a", "r1", "w.bin")).exists(),
+        "w.bin should have been moved out of a"
+    );
+    #[cfg(unix)]
+    {
+        let moved_md = std::fs::metadata(st.file_path("b", "r1", "w.bin")).expect("stat b");
+        assert_eq!(
+            (moved_md.dev(), moved_md.ino()),
+            orig_id,
+            "w.bin should be renamed in place without copying bytes"
+        );
+    }
+
+    d.purge_pass().await;
+    assert_eq!(d.status().removals[0].state, crate::server::REMOVAL_REMOVED);
+    assert!(!st.has_manifest("a", "r1"));
+}

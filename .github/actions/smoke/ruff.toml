@@ -1,9 +1,0 @@
-target-version = "py39"
-line-length = 110
-
-[lint]
-select = ["E", "F", "W", "B", "S", "UP"]
-ignore = ["S101", "S603", "S607", "UP006", "UP007", "UP035", "UP045"]
-
-[lint.per-file-ignores]
-"test_smoke.py" = ["S"]

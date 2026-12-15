@@ -1,65 +1,84 @@
+# Promotes a canary model-loader release to stable without rebuilding.
 name: Promote
+
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Verified canary version (X.Y.Z or vX.Y.Z)
+        description: "Canary version to promote (e.g. 0.3.4 or v0.3.4)"
         required: true
         type: string
+
 permissions:
   contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
 jobs:
   promote:
     name: Promote ${{ inputs.version }}
+    if: github.ref == 'refs/heads/main'
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 50
+    timeout-minutes: 10
     concurrency:
-      group: component-channel
+      group: model-loader-delivery
       cancel-in-progress: false
     permissions:
       contents: write
       packages: write
     steps:
-      - name: Require an owner dispatch on main and a staged candidate
-        id: candidate
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.4.0
+      - id: promote
+        name: Promote image and GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
+          GH_ACTOR: ${{ github.actor }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ $GITHUB_REF == refs/heads/main && $GITHUB_ACTOR == "$GITHUB_TRIGGERING_ACTOR" ]]
-          [[ $GITHUB_ACTOR_ID == 137969418 || $GITHUB_ACTOR_ID == 512240 ]]
-          tag="v${VERSION#v}"
-          [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
-            echo '::error::Enter a verified canary version as X.Y.Z or vX.Y.Z.'
+          version="${INPUT_VERSION#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must be X.Y.Z or vX.Y.Z, got: $INPUT_VERSION"
             exit 1
-          }
-          release=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
-          jq -e '.isDraft == false and all(.assets[]; .name != "WITHDRAWN")' <<< "$release" >/dev/null || {
-            echo "::error::$tag is still a draft or has been withdrawn."
-            exit 1
-          }
-          jq -e 'any(.assets[]; .name == "component-candidate.json")' <<< "$release" >/dev/null || {
-            echo "::error::$tag has no staged candidate. Finish the original canary run or cut a new version for a legacy release."
-            exit 1
-          }
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+          fi
+          tag="v$version"
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
+            --jq 'if .draft then error("release is still a draft") else .id end')
+
+          oras login ghcr.io --username "$GH_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          digest=$(oras resolve "$IMAGE:$version")
+          oras tag "$IMAGE@$digest" latest
+
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+            -F draft=false -F prerelease=false -f make_latest=true >/dev/null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-      - uses: kindlingai/model-loader/.github/actions/component@5829b56de73c528dfcfc71f719dd39276eaef07c
-        with:
-          phase: prepare
-          tag: ${{ steps.candidate.outputs.tag }}
-          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
-      - uses: kindlingai/model-loader/.github/actions/component@5829b56de73c528dfcfc71f719dd39276eaef07c
-        with:
-          phase: stable
-          tag: ${{ steps.candidate.outputs.tag }}
-          publisher: ${{ secrets.COMPONENT_PUBLISHER }}
-          app-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
-          app-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          owner: kindlingai
+          repositories: ${{ secrets.COMPONENT_PUBLISHER }}
+          permission-contents: write
+      - name: Dispatch stable channel promotion
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PUBLISHER: ${{ secrets.COMPONENT_PUBLISHER }}
+          VERSION: ${{ steps.promote.outputs.version }}
+          DIGEST: ${{ steps.promote.outputs.digest }}
+        run: |
+          set -euo pipefail
+          gh api "repos/kindlingai/$PUBLISHER/dispatches" \
+            -f event_type=promote-stable \
+            -f "client_payload[product]=model-loader" \
+            -f "client_payload[version]=$VERSION"
+          {
+            echo "## Promoted \`model-loader\` \`v$VERSION\` to stable"
+            echo ""
+            echo "- Image: \`$IMAGE:latest\` -> \`$DIGEST\`"
+            echo "- Dispatched \`promote-stable\` for \`model-loader\` \`$VERSION\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -71,8 +71,8 @@ titles follow [Conventional Commits](https://www.conventionalcommits.org/)
 `Release-As: X.Y.Z` footer to request an explicit version.
 
 Merging the Release PR updates `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, and
-`.release-please-manifest.json`, creates the `vX.Y.Z` tag and GitHub Release,
-and publishes:
+`.release-please-manifest.json`, creates the `vX.Y.Z` tag and a draft GitHub
+Release, then tests the tagged commit before publishing:
 
 - `ghcr.io/kindlingai/model-loader:<version>` and `:v<version>` for linux/amd64
   and linux/arm64, with `:canary` after signed delivery. The
@@ -90,11 +90,14 @@ gh attestation verify oci://ghcr.io/kindlingai/model-loader@sha256:<digest> -R k
 
 The release stays a prerelease while the workflow checks explicit
 `kindling components install model-loader@canary` installs and upgrades.
-A release owner runs **Promote** on `main` with the tested `vX.Y.Z`. Promote
+After **Canary verified** succeeds, a release owner runs **Promote** on
+`main` with the tested `X.Y.Z` or `vX.Y.Z`. Promote
 checks the producer run, signed canary and prior stable version before moving
 the image digest, signed stable pointer and GitHub default. Each move has a
 readback. To withdraw a candidate, attach a release asset named `WITHDRAWN`.
 Retry failed jobs in the original run. Changed bytes require a new version.
+A legacy release without `component-candidate.json` cannot be promoted.
+Cut a new version through the Release PR rather than rebuilding the old tag.
 
 ## Layout
 

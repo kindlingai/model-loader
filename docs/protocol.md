@@ -213,7 +213,7 @@ none, and a file of small segments never has):
   against it. A node older than small segments sends this only for a
   request of one segment.
 - `X-Segment-Trust`: how this node verified each, in the same order:
-  `manifest`, `origin` or `requester`. The requester takes `manifest` as
+  `manifest`, `origin`, `p2p` or `requester`. The requester takes `manifest` as
   `origin`, unless its own manifest has segment hashes for the file: it
   skips consumer checksums only on bytes it checked itself.
 
@@ -252,7 +252,10 @@ nobody has to tell it the name.
 {
   "models": [
     {"name": "glm-5.3-exlr8", "revision": "main",
-     "source": {"type": "huggingface", "repo": "kindlingai/glm-5.3-exlr8-k2-k3-k4"}},
+     "source": {"type": "huggingface", "repo": "kindlingai/glm-5.3-exlr8-k2-k3-k4",
+                "magnet": "magnet:?xt=urn:btmh:1220...&xt=urn:btih:..."}},
+    {"name": "p2p-only", "revision": "v1",
+     "source": {"type": "p2p", "magnet": "magnet:?xt=urn:btmh:1220...&xt=urn:btih:..."}},
     {"name": "small", "revision": "v1",
      "source": {"type": "http", "url": "https://files.example/small/"}}
   ]

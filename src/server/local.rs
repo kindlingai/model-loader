@@ -126,13 +126,16 @@ pub struct CatalogModel {
     pub source: CatalogSource,
 }
 
-/// A catalog entry's origin: type huggingface with repo, or type http with
-/// url.
+/// A catalog entry's origin locators.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CatalogSource {
-    /// "huggingface" or "http".
-    #[serde(rename = "type", deserialize_with = "nullable")]
+    /// Source transport label (`"huggingface"`, `"http"`, or `"p2p"`).
+    #[serde(
+        rename = "type",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "nullable"
+    )]
     pub kind: String,
     /// The Hugging Face repo.
     #[serde(
@@ -146,6 +149,12 @@ pub struct CatalogSource {
         deserialize_with = "nullable"
     )]
     pub url: String,
+    /// The peer-to-peer magnet URI.
+    #[serde(
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "nullable"
+    )]
+    pub magnet: String,
 }
 
 /// Bounds a request's JSON. A fetch plan for one rank of a large MoE model

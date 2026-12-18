@@ -175,6 +175,7 @@ fn rate_reader_keeps_claims() {
             sums: vec!["s".into()],
             trusts: vec!["t".into()],
             origin: true,
+            p2p: false,
         },
     };
     let rate = Rate::new(1 << 20);

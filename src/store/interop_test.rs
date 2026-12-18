@@ -167,6 +167,7 @@ fn build(dir: &Path) {
         path: "config.json".into(),
         size: cfg.len() as i64,
         sha256: cfg_sum.clone(),
+        pieces_root: String::new(),
         segment_size: DEFAULT_SEGMENT_SIZE,
         segment_sha256: vec![cfg_sum],
     };

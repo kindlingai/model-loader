@@ -146,6 +146,7 @@ fn model(kind: SourceType, repo: &str, url: &str, revision: &str) -> Model {
             kind,
             repo: repo.into(),
             url: url.into(),
+            magnet: String::new(),
         },
         revision: revision.into(),
         ..Default::default()

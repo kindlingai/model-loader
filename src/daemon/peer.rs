@@ -217,14 +217,21 @@ impl Daemon {
             s.fetchers.push(Arc::new(SeedFetcher::new(root, m)));
         }
         s.built_at = Instant::now();
-        if s.wan_eligible
-            && let Ok(src) = self.sources.for_model(m)
-        {
-            s.fetchers.push(Arc::new(WanFetcher {
-                source: src,
-                model: at_commit(m, manifest),
-                rate: self.origin_rate.clone(),
-            }));
+        if s.wan_eligible {
+            if self.p2p.is_enabled() && m.source.has_magnet() {
+                let mf_arc = Some(Arc::new(manifest.clone()));
+                let rs_arc = self.rev_state(manifest).ok();
+                if let Ok(Some(p2p_fetcher)) = self.p2p.fetcher(m, mf_arc, rs_arc) {
+                    s.fetchers.push(p2p_fetcher);
+                }
+            }
+            if let Ok(src) = self.sources.for_model(m) {
+                s.fetchers.push(Arc::new(WanFetcher {
+                    source: src,
+                    model: at_commit(m, manifest),
+                    rate: self.origin_rate.clone(),
+                }));
+            }
         }
         s
     }

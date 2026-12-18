@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod discovery;
 pub mod env;
 pub mod logx;
+pub mod p2p;
 pub mod request;
 pub mod server;
 pub mod source;

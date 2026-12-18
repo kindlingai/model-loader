@@ -133,6 +133,150 @@ pub struct Source {
     /// The base URL of the file tree, for [`SourceType::Http`].
     #[serde(default, deserialize_with = "nullable")]
     pub url: String,
+    /// Peer-to-peer magnet URI (`magnet:?xt=urn:btmh:1220...&xt=urn:btih:...`).
+    #[serde(default, deserialize_with = "nullable")]
+    pub magnet: String,
+}
+
+/// Parsed info-hashes extracted from a peer-to-peer magnet URI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MagnetHashes {
+    /// 64-char lowercase hex v2 SHA-256 info-hash (`urn:btmh:1220...`), if present.
+    pub v2: Option<String>,
+    /// 40-char lowercase hex v1 SHA-1 info-hash (`urn:btih:...`), if present.
+    pub v1: Option<String>,
+}
+
+impl MagnetHashes {
+    /// Preferred canonical hash identifier (v2 if present, otherwise v1).
+    pub fn primary(&self) -> Option<&str> {
+        self.v2.as_deref().or(self.v1.as_deref())
+    }
+}
+
+/// Parses and validates a peer-to-peer magnet URI, returning its pinned hashes.
+pub fn parse_magnet_hashes(uri: &str) -> Result<MagnetHashes, String> {
+    let trimmed = uri.trim();
+    let Some(query) = trimmed.strip_prefix("magnet:?") else {
+        return Err("magnet URI must start with \"magnet:?\"".to_string());
+    };
+    let mut out = MagnetHashes::default();
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k != "xt" && !k.starts_with("xt.") {
+            continue;
+        }
+        let val = percent_encoding::percent_decode_str(v).decode_utf8_lossy();
+        if let Some(rest) = val.strip_prefix("urn:btmh:1220") {
+            if rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                out.v2 = Some(rest.to_ascii_lowercase());
+            } else {
+                return Err(format!(
+                    "invalid v2 info-hash in magnet URI: expected 64 hex chars after urn:btmh:1220, got {}",
+                    quote(rest)
+                ));
+            }
+        } else if let Some(rest) = val.strip_prefix("urn:btih:") {
+            if rest.len() == 40 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                out.v1 = Some(rest.to_ascii_lowercase());
+            } else if rest.len() == 32 && is_base32(rest) {
+                let decoded = decode_base32_20(rest)
+                    .ok_or_else(|| format!("invalid base32 v1 info-hash {}", quote(rest)))?;
+                out.v1 = Some(hex::encode(decoded));
+            } else {
+                return Err(format!(
+                    "invalid v1 info-hash in magnet URI: expected 40 hex or 32 base32 chars, got {}",
+                    quote(rest)
+                ));
+            }
+        }
+    }
+    if out.v2.is_none() && out.v1.is_none() {
+        return Err(
+            "magnet URI must include at least one xt=urn:btmh:1220<sha256> or xt=urn:btih:<sha1> hash"
+                .to_string(),
+        );
+    }
+    Ok(out)
+}
+
+fn is_base32(s: &str) -> bool {
+    s.bytes()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7'))
+}
+
+fn decode_base32_20(s: &str) -> Option<[u8; 20]> {
+    let mut out = [0u8; 20];
+    let mut bits: u32 = 0;
+    let mut nbits: u8 = 0;
+    let mut idx = 0usize;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a',
+            b'2'..=b'7' => b - b'2' + 26,
+            _ => return None,
+        };
+        bits = (bits << 5) | u32::from(val);
+        nbits += 5;
+        if nbits >= 8 {
+            nbits -= 8;
+            if idx < 20 {
+                out[idx] = ((bits >> nbits) & 0xff) as u8;
+                idx += 1;
+            }
+        }
+    }
+    (idx == 20).then_some(out)
+}
+
+impl Source {
+    /// Whether a Hugging Face repository locator is configured.
+    pub fn has_repo(&self) -> bool {
+        !self.repo.is_empty()
+    }
+
+    /// Whether a plain HTTP base URL locator is configured.
+    pub fn has_url(&self) -> bool {
+        !self.url.is_empty()
+    }
+
+    /// Whether a peer-to-peer magnet URI is configured.
+    pub fn has_magnet(&self) -> bool {
+        !self.magnet.is_empty()
+    }
+
+    /// Whether peer-to-peer is the only configured transport (no Hub repo or HTTP URL).
+    pub fn is_p2p_only(&self) -> bool {
+        self.has_magnet() && !self.has_repo() && !self.has_url()
+    }
+
+    /// The HTTP/Hub origin [`SourceType`] selected by the locators, if any.
+    /// `type` is ignored whenever a locator is set.
+    pub fn origin_kind(&self) -> Option<SourceType> {
+        if self.has_url() {
+            Some(SourceType::Http)
+        } else if self.has_repo() {
+            Some(SourceType::HuggingFace)
+        } else {
+            None
+        }
+    }
+
+    /// Canonical transport label for local API reporting (`"http"`, `"huggingface"`, or `"p2p"`).
+    pub fn api_kind(&self) -> &'static str {
+        if self.has_url() {
+            "http"
+        } else if self.has_repo() {
+            "huggingface"
+        } else if self.has_magnet() {
+            "p2p"
+        } else {
+            ""
+        }
+    }
 }
 
 /// One catalog entry: a named model pinned to a specific revision of a source.
@@ -251,24 +395,45 @@ impl Catalog {
                 )
                 .into());
             }
-            match &m.source.kind {
-                SourceType::HuggingFace if m.source.repo.is_empty() => {
-                    return Err(
-                        format!("catalog: model {name}: huggingface source requires repo").into(),
-                    );
+            let has_repo = m.source.has_repo();
+            let has_url = m.source.has_url();
+            let has_magnet = m.source.has_magnet();
+            if has_url && (has_repo || has_magnet) {
+                return Err(format!(
+                    "catalog: model {name}: url cannot be combined with repo or magnet"
+                )
+                .into());
+            }
+            if !has_repo && !has_url && !has_magnet {
+                match &m.source.kind {
+                    SourceType::HuggingFace => {
+                        return Err(format!(
+                            "catalog: model {name}: huggingface source requires repo"
+                        )
+                        .into());
+                    }
+                    SourceType::Http => {
+                        return Err(
+                            format!("catalog: model {name}: http source requires url").into()
+                        );
+                    }
+                    SourceType::Other(t) if t.is_empty() => {
+                        return Err(format!(
+                            "catalog: model {name}: source requires repo, magnet, or url"
+                        )
+                        .into());
+                    }
+                    SourceType::Other(t) => {
+                        return Err(format!(
+                            "catalog: model {name}: unknown source type {}",
+                            quote(t)
+                        )
+                        .into());
+                    }
                 }
-                SourceType::Http if m.source.url.is_empty() => {
-                    return Err(format!("catalog: model {name}: http source requires url").into());
-                }
-                SourceType::Http | SourceType::HuggingFace => {}
-                SourceType::Other(t) if t.is_empty() => {
-                    return Err(format!("catalog: model {name}: source.type is required").into());
-                }
-                SourceType::Other(t) => {
-                    return Err(
-                        format!("catalog: model {name}: unknown source type {}", quote(t)).into(),
-                    );
-                }
+            }
+            if has_magnet && let Err(e) = parse_magnet_hashes(&m.source.magnet) {
+                return Err(format!("catalog: model {name}: {e}").into());
             }
             for r in &m.segment_sizes {
                 if let Err(e) = validate_glob(&r.path) {

@@ -14,7 +14,7 @@ use super::disk::{SpaceNeed, segment_needs};
 use super::peer::Sources;
 use super::pull::{chunk_workers, lazy};
 use super::requests::{FileJob, resolve_each};
-use super::{Daemon, Error, blocking, io_err, join_all_tasks, lock};
+use super::{Daemon, Error, ErrorKind, blocking, io_err, join_all_tasks, lock};
 use crate::catalog::gofmt::{os_error, path_error};
 use crate::logf;
 use crate::server::{
@@ -46,10 +46,15 @@ impl Daemon {
             Err(_) => match self.acquire_manifest(ctx, w).await {
                 Ok(mf) => mf,
                 Err(e) => {
+                    let is_p2p_disabled = e.is(ErrorKind::P2pDisabled);
                     let mut ms = ModelStatus {
                         model: m.name.clone(),
                         revision: m.revision.clone(),
-                        state: STATE_PENDING.to_string(),
+                        state: if is_p2p_disabled {
+                            STATE_ERROR.to_string()
+                        } else {
+                            STATE_PENDING.to_string()
+                        },
                         error: e.to_string(),
                         ..ModelStatus::default()
                     };
@@ -57,7 +62,7 @@ impl Daemon {
                         ms.selection = SELECTION_PARTIAL.to_string();
                     }
                     self.set_status(ms);
-                    return Ok(());
+                    return if is_p2p_disabled { Err(e) } else { Ok(()) };
                 }
             },
         };
@@ -105,6 +110,15 @@ impl Daemon {
         }
         if rs.complete() || need.satisfied(&manifest, &rs) {
             self.set_status(progress(w, &manifest, &need, &rs, STATE_READY));
+            if self.is_wan_eligible()
+                && m.source.has_magnet()
+                && let Err(e) = self
+                    .p2p
+                    .on_model_ready(m, manifest.clone(), rs.clone())
+                    .await
+            {
+                logf!("model-loader: {}@{}: peer-to-peer: {e}", m.name, m.revision);
+            }
             return Ok(());
         }
 
@@ -157,51 +171,61 @@ impl Daemon {
             lock(&pass.st).srcs = Some(s);
         }
 
+        if self.is_wan_eligible() && m.source.has_magnet() && self.p2p.is_enabled() {
+            let wanted_paths: Vec<&str> = need.files.keys().map(String::as_str).collect();
+            self.p2p.select_files(m, &wanted_paths);
+        }
+
         let prio = self.file_priorities(m, &manifest);
         let js = pass.jobs_for(&need, &prio);
         let mut runs: JoinSet<()> = JoinSet::new();
         runs.spawn(pass.clone().fetch(js));
         loop {
             tokio::select! {
-                r = runs.join_next() => match r {
-                    None => break,
-                    Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                    Some(_) => {}
-                },
-                nw = next_update(&mut updates) => {
-                    let n = match resolve_each(&manifest, &nw) {
-                        (Some(n), _) => n,
-                        (None, _) => continue,
-                    };
-                    let prio = self.file_priorities(m, &manifest);
-                    let js = pass.jobs_for(&n, &prio);
-                    if js.is_empty() {
-                        continue;
-                    }
-                    let pass = pass.clone();
-                    runs.spawn(async move {
-                        let mut needs = Vec::new();
-                        for j in &js {
-                            needs.extend(segment_needs(
-                                &pass.manifest,
-                                &pass.rs,
-                                j.fi,
-                                &j.fneed.segments,
-                                pass.d.block_size(),
-                            ));
-                        }
-                        let room = match pass.d.make_room(&pass.ctx, needs).await {
-                            Ok(r) => r,
-                            Err(e) => {
-                                lock(&pass.st).errs.push(e);
-                                return;
-                            }
+                    r = runs.join_next() => match r {
+                        None => break,
+                        Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                        Some(_) => {}
+                    },
+                    nw = next_update(&mut updates) => {
+                        let n = match resolve_each(&manifest, &nw) {
+                            (Some(n), _) => n,
+                            (None, _) => continue,
                         };
-                        pass.clone().fetch(js).await;
-                        drop(room);
-                    });
-                }
+                        if self.is_wan_eligible() && m.source.has_magnet() && self.p2p.is_enabled() {
+                let wanted_paths: Vec<&str> = need.files.keys().map(String::as_str).collect();
+                self.p2p.select_files(m, &wanted_paths);
             }
+
+            let prio = self.file_priorities(m, &manifest);
+                        let js = pass.jobs_for(&n, &prio);
+                        if js.is_empty() {
+                            continue;
+                        }
+                        let pass = pass.clone();
+                        runs.spawn(async move {
+                            let mut needs = Vec::new();
+                            for j in &js {
+                                needs.extend(segment_needs(
+                                    &pass.manifest,
+                                    &pass.rs,
+                                    j.fi,
+                                    &j.fneed.segments,
+                                    pass.d.block_size(),
+                                ));
+                            }
+                            let room = match pass.d.make_room(&pass.ctx, needs).await {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    lock(&pass.st).errs.push(e);
+                                    return;
+                                }
+                            };
+                            pass.clone().fetch(js).await;
+                            drop(room);
+                        });
+                    }
+                }
         }
         drop(room);
         let errs = std::mem::take(&mut lock(&pass.st).errs);
@@ -213,6 +237,16 @@ impl Daemon {
         }
 
         self.set_status(progress(w, &manifest, &need, &rs, STATE_DOWNLOADING));
+        if self.is_wan_eligible()
+            && m.source.has_magnet()
+            && (rs.complete() || need.satisfied(&manifest, &rs))
+            && let Err(e) = self
+                .p2p
+                .on_model_ready(m, manifest.clone(), rs.clone())
+                .await
+        {
+            logf!("model-loader: {}@{}: peer-to-peer: {e}", m.name, m.revision);
+        }
         Ok(())
     }
 

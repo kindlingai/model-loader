@@ -176,15 +176,23 @@ impl Registry {
             .expect("registry")
     }
 
-    /// Returns the [`Source`] matching `m.source.kind`.
+    /// Returns the HTTP or Hub [`Source`] matching `m.source`'s locators.
     pub fn for_model(&self, m: &Model) -> Result<Arc<dyn Source>, Error> {
-        match &m.source.kind {
-            SourceType::Http => Ok(self.http.clone()),
-            SourceType::HuggingFace => Ok(self.hf.clone()),
-            SourceType::Other(t) => Err(Error::other(format!(
-                "source: unknown source type {}",
-                quote(t)
-            ))),
+        match m.source.origin_kind() {
+            Some(SourceType::Http) => Ok(self.http.clone()),
+            Some(SourceType::HuggingFace) => Ok(self.hf.clone()),
+            _ => match &m.source.kind {
+                SourceType::Http => Ok(self.http.clone()),
+                SourceType::HuggingFace => Ok(self.hf.clone()),
+                SourceType::Other(t) if !t.is_empty() => Err(Error::other(format!(
+                    "source: unknown source type {}",
+                    quote(t)
+                ))),
+                _ => Err(Error::other(format!(
+                    "source: model {} has no HTTP or Hub origin",
+                    quote(&m.name)
+                ))),
+            },
         }
     }
 

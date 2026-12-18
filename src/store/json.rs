@@ -9,7 +9,9 @@ use serde_json::ser::{CompactFormatter, Formatter, PrettyFormatter};
 use time::OffsetDateTime;
 
 use super::manifest::MAX_SEGMENTS_PER_FILE;
-use super::state::{FileState, T_MANIFEST, T_ORIGIN, T_REQUESTER, runs, trust_code, trust_name};
+use super::state::{
+    FileState, T_MANIFEST, T_ORIGIN, T_P2P, T_REQUESTER, runs, trust_code, trust_name,
+};
 
 /// Encodes `v` as JSON with HTML-safe string escaping (`<`, `>`, `&`, U+2028,
 /// U+2029) and no trailing newline.
@@ -278,7 +280,7 @@ impl Serialize for FileState {
         };
         if self.small {
             if !self.trust.is_empty() {
-                for c in T_ORIGIN..=T_REQUESTER {
+                for c in [T_ORIGIN, T_REQUESTER, T_P2P] {
                     let mut out: Vec<[usize; 2]> = Vec::new();
                     for r in runs(&self.segments_done) {
                         for i in r[0]..r[1] {

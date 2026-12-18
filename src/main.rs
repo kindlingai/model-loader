@@ -17,6 +17,10 @@ use model_loader::discovery::{
     DEFAULT_MENTAT_URL, Discoverer, K8sDns, Mentat, MentatHolding, MentatRecord, Multi, Static,
 };
 use model_loader::env::{LOCAL_TOKEN_ENV, hf_token, local_token};
+use model_loader::p2p::{
+    P2pConfig,
+    publish::{DEFAULT_PIECE_LENGTH, PublishOptions},
+};
 use model_loader::server::{self, Handler, StatusResponse};
 use model_loader::{catalog, logf, request, source, store};
 use tokio::task::JoinHandle;
@@ -54,6 +58,8 @@ enum Command {
     Serve(Box<ServeArgs>),
     /// Check that the local request API answers HTTP 200.
     Check(CheckArgs),
+    /// Build peer-to-peer metadata for a model directory and print its magnet URI.
+    P2pMeta(P2pMetaArgs),
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +217,30 @@ struct ServeArgs {
     /// Comma-separated `host:port` peers to relay for.
     #[arg(long, value_name = "CSV", default_value = "")]
     relay: String,
+
+    /// Disable peer-to-peer downloads (enabled by default).
+    #[arg(long)]
+    no_p2p: bool,
+
+    /// Opt in to seeding verified peer-to-peer files back to the public network.
+    #[arg(long)]
+    p2p_seed: bool,
+
+    /// Cap on peer-to-peer download rate in bytes/sec (e.g. `50M`); empty or `0` disables.
+    #[arg(long, value_name = "RATE", default_value = "")]
+    p2p_rate: String,
+
+    /// Cap on peer-to-peer upload/seeding rate in bytes/sec (e.g. `10M`); empty or `0` disables.
+    #[arg(long, value_name = "RATE", default_value = "")]
+    p2p_seed_rate: String,
+
+    /// Enable NAT-PMP port mapping for peer-to-peer on home networks (off by default).
+    #[arg(long)]
+    p2p_port_map: bool,
+
+    /// Peer-to-peer TCP listen port (`0` chooses an available port).
+    #[arg(long, value_name = "PORT", default_value_t = 0)]
+    p2p_port: u16,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -223,12 +253,40 @@ struct CheckArgs {
     store: String,
 }
 
+#[derive(Args, Debug, Clone)]
+struct P2pMetaArgs {
+    /// Directory holding the model revision files.
+    dir: PathBuf,
+
+    /// Output path for the peer-to-peer metadata file.
+    #[arg(long, value_name = "PATH")]
+    out: PathBuf,
+
+    /// Optional root name recorded in metadata (defaults to directory name).
+    #[arg(long, value_name = "NAME", default_value = "")]
+    name: String,
+
+    /// Piece length as bytes (power of two, e.g. `4M` or `16M`).
+    #[arg(long, value_name = "SIZE", default_value = "4M")]
+    piece_length: String,
+
+    /// Optional tracker announce URL (repeatable).
+    #[arg(long, value_name = "URL")]
+    tracker: Vec<String>,
+
+    /// Optional comment (e.g. `commit:<40-hex>`).
+    #[arg(long, value_name = "TEXT")]
+    comment: Option<String>,
+}
+
 /// Validated configuration derived from [`ServeArgs`].
 #[derive(Debug, Clone)]
 struct ValidatedServe {
     args: ServeArgs,
     origin_bps: i64,
     peer_bps: i64,
+    p2p_bps: i64,
+    p2p_seed_bps: i64,
     local_token: String,
 }
 
@@ -276,6 +334,20 @@ fn validate_serve(args: ServeArgs, tok: &str) -> Result<ValidatedServe, String> 
             0
         }
     };
+    let p2p_bps = match store::parse_bytes(&args.p2p_rate) {
+        Ok(n) => n,
+        Err(e) => {
+            errs.push(format!("--p2p-rate: {e}"));
+            0
+        }
+    };
+    let p2p_seed_bps = match store::parse_bytes(&args.p2p_seed_rate) {
+        Ok(n) => n,
+        Err(e) => {
+            errs.push(format!("--p2p-seed-rate: {e}"));
+            0
+        }
+    };
     for a in daemon::parse_relay_for(&args.relay) {
         if let Err(e) = split_host_port(&a) {
             errs.push(format!("--relay: invalid address {a:?}: {e}"));
@@ -293,6 +365,8 @@ fn validate_serve(args: ServeArgs, tok: &str) -> Result<ValidatedServe, String> 
         args,
         origin_bps,
         peer_bps,
+        p2p_bps,
+        p2p_seed_bps,
         local_token: tok.to_string(),
     })
 }
@@ -358,6 +432,43 @@ async fn run_command(cmd: Command) -> Result<(), String> {
             let cfg = validate_serve(*args, &tok)?;
             serve(cfg, None).await
         }
+        Command::P2pMeta(args) => run_p2p_meta(args),
+    }
+}
+
+fn run_p2p_meta(args: P2pMetaArgs) -> Result<(), String> {
+    #[cfg(not(feature = "p2p"))]
+    {
+        let _ = args;
+        return Err("peer-to-peer support is not compiled into this binary".to_string());
+    }
+    #[cfg(feature = "p2p")]
+    {
+        let piece_len_i64 =
+            store::parse_bytes(&args.piece_length).map_err(|e| format!("--piece-length: {e}"))?;
+        let piece_length = if piece_len_i64 <= 0 {
+            DEFAULT_PIECE_LENGTH
+        } else {
+            usize::try_from(piece_len_i64)
+                .map_err(|_| "--piece-length overflows usize".to_string())?
+        };
+        let opts = PublishOptions {
+            name: args.name,
+            piece_length,
+            trackers: args.tracker,
+            comment: args.comment,
+        };
+        let pub_meta = model_loader::p2p::publish::build_p2p_metadata(&args.dir, &opts)?;
+        if let Some(parent) = args.out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&args.out, &pub_meta.bytes)
+            .map_err(|e| format!("write {}: {e}", args.out.display()))?;
+        println!("{}", pub_meta.magnet);
+        Ok(())
     }
 }
 
@@ -436,6 +547,15 @@ async fn serve(cfg: ValidatedServe, stop: Option<CancellationToken>) -> Result<(
         min_free,
         dedup: args.dedup == DedupMode::Copy,
         relay_for: daemon::parse_relay_for(&args.relay),
+        p2p: P2pConfig {
+            enabled: !args.no_p2p,
+            seed: args.p2p_seed,
+            download_rate: cfg.p2p_bps,
+            seed_rate: cfg.p2p_seed_bps,
+            port_map: args.p2p_port_map,
+            listen_port: args.p2p_port,
+            ..P2pConfig::default()
+        },
     });
 
     let mut srv = server::Server::new(st, d.clone());
@@ -465,11 +585,13 @@ async fn serve(cfg: ValidatedServe, stop: Option<CancellationToken>) -> Result<(
         node_id,
         roles.join("+")
     );
-    if cfg.origin_bps > 0 || cfg.peer_bps > 0 {
+    if cfg.origin_bps > 0 || cfg.peer_bps > 0 || cfg.p2p_bps > 0 || cfg.p2p_seed_bps > 0 {
         logf!(
-            "model-loader: read caps: origin {}, peers {}",
+            "model-loader: rate caps: origin {}, peers {}, p2p {}, p2p-seed {}",
             rate_label(cfg.origin_bps),
-            rate_label(cfg.peer_bps)
+            rate_label(cfg.peer_bps),
+            rate_label(cfg.p2p_bps),
+            rate_label(cfg.p2p_seed_bps)
         );
     }
 

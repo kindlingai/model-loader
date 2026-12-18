@@ -14,6 +14,7 @@ mod checks;
 mod disk;
 mod json;
 mod manifest;
+mod merkle;
 mod osx;
 mod punch;
 mod state;
@@ -41,10 +42,11 @@ pub use manifest::{
     DEFAULT_SEGMENT_SIZE, FileManifest, HashInput, MAX_SEGMENT_SIZE, MIN_SEGMENT_SIZE, Manifest,
     chunk_size, hash_file, set_chunk_size,
 };
+pub use merkle::{MERKLE_BLOCK_SIZE, fold_merkle_tree, merkle_root_bytes, merkle_root_file};
 pub use osx::PathError;
 pub use state::{
-    FileLockGuard, FileState, Range, RevisionState, TRUST_MANIFEST, TRUST_ORIGIN, TRUST_REQUESTER,
-    runs,
+    FileLockGuard, FileState, Range, RevisionState, TRUST_MANIFEST, TRUST_ORIGIN, TRUST_P2P,
+    TRUST_REQUESTER, runs,
 };
 pub use uncache::uncache;
 
@@ -1018,11 +1020,17 @@ pub fn verify_whole_file_from(
         .metadata()
         .map_err(|e| osx::errno(e.raw_os_error().unwrap_or(libc::EIO)))?
         .len() as i64;
-    if fm.sha256.is_empty() {
-        return Ok(size == fm.size);
-    }
     if size != fm.size {
         return Ok(false);
+    }
+    if !fm.pieces_root.is_empty() && fm.size > 0 {
+        let got = merkle_root_file(f, fm.size).map_err(|e| osx::wrap(&fm.path, e))?;
+        if !got.eq_ignore_ascii_case(&fm.pieces_root) {
+            return Ok(false);
+        }
+    }
+    if fm.sha256.is_empty() {
+        return Ok(true);
     }
     hash_uncached(f, from, fm.size - from, &mut h).map_err(|e| osx::wrap(&fm.path, e))?;
     Ok(hex::encode(h.finalize()) == fm.sha256)

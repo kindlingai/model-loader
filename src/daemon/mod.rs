@@ -73,6 +73,7 @@ use tokio_util::task::TaskTracker;
 use crate::catalog::gofmt::os_error;
 use crate::catalog::{Catalog, Selection};
 use crate::discovery::Discoverer;
+use crate::p2p::{P2pConfig, P2pManager};
 use crate::request;
 use crate::server::{self, DiskStatus, HeldStatus, ModelStatus, RemovalStatus, StatusResponse};
 use crate::source;
@@ -115,6 +116,8 @@ pub enum ErrorKind {
     SomePieces,
     /// A dedup twin is no longer held whole.
     NotHeld,
+    /// Model is only available via peer-to-peer and peer-to-peer downloads are disabled.
+    P2pDisabled,
 }
 
 impl ErrorKind {
@@ -349,6 +352,9 @@ pub struct Config {
 
     /// The nodes, as host:port, this node relays for. Empty: no relay.
     pub relay_for: Vec<String>,
+
+    /// Peer-to-peer download and seeding configuration.
+    pub p2p: P2pConfig,
 }
 
 impl Config {
@@ -383,6 +389,7 @@ impl Config {
             min_free: 0,
             dedup: false,
             relay_for: Vec::new(),
+            p2p: P2pConfig::default(),
         }
     }
 }
@@ -432,6 +439,7 @@ pub struct Daemon {
     seed_stores: Vec<PathBuf>,
     catalog_path: String,
     sources: Arc<source::Registry>,
+    p2p: Arc<P2pManager>,
     discoverer: RwLock<Arc<dyn Discoverer>>,
     selection_path: Option<PathBuf>,
     peers: PeerClient,
@@ -493,6 +501,14 @@ impl Daemon {
             Ok(n) if n > 0 => n,
             _ => DEFAULT_PULL_WORKERS,
         };
+        let mut p2p_cfg = cfg.p2p;
+        if p2p_cfg.catalog_dir.is_none() && !cfg.catalog_path.is_empty() {
+            p2p_cfg.catalog_dir = std::path::Path::new(&cfg.catalog_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from);
+        }
+        let p2p = Arc::new(P2pManager::new(cfg.store.clone(), p2p_cfg));
         Arc::new_cyclic(|me| Daemon {
             me: me.clone(),
             node_id: cfg.node_id,
@@ -502,6 +518,7 @@ impl Daemon {
             seed_stores: cfg.seed_stores,
             catalog_path: cfg.catalog_path,
             sources: Arc::new(cfg.sources),
+            p2p,
             discoverer: RwLock::new(cfg.discoverer),
             selection_path: Some(PathBuf::from(cfg.selection_path))
                 .filter(|p| !p.as_os_str().is_empty()),
@@ -607,6 +624,11 @@ impl Daemon {
     /// peer has them yet.
     pub fn is_wan_eligible(&self) -> bool {
         self.roles.iter().any(|r| r == "root")
+    }
+
+    /// Access to the peer-to-peer session manager.
+    pub fn p2p(&self) -> &Arc<P2pManager> {
+        &self.p2p
     }
 
     /// Loads a manifest off the async worker threads.
@@ -758,6 +780,7 @@ impl Daemon {
         }
         tasks.close();
         tasks.wait().await;
+        self.p2p.stop_all();
     }
 
     /// Runs one pass over every catalog entry this node's selection wants,

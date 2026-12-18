@@ -275,9 +275,10 @@ impl Daemon {
                 name: m.name.clone(),
                 revision: m.revision.clone(),
                 source: CatalogSource {
-                    kind: m.source.kind.as_str().to_string(),
+                    kind: m.source.api_kind().to_string(),
                     repo: m.source.repo.clone(),
                     url: m.source.url.clone(),
+                    magnet: m.source.magnet.clone(),
                 },
             })
             .collect()
@@ -309,6 +310,15 @@ impl Daemon {
             st.error = ms.error.clone();
         }
         let Ok(mf) = self.store.load_manifest(&model, &revision) else {
+            if self.is_wan_eligible()
+                && !self.p2p.is_enabled()
+                && self
+                    .catalog_model(&model, &revision)
+                    .is_some_and(|cm| cm.source.is_p2p_only())
+            {
+                st.state = STATE_INVALID.to_string();
+                st.error = crate::p2p::p2p_disabled_error(&model, &revision);
+            }
             return st; // no manifest yet
         };
         let mf = Arc::new(mf);

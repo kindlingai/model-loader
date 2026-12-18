@@ -13,6 +13,7 @@ static musl executable with pure-Rust TLS (`rustls`).
 - `src/catalog/`: Strict TOML parsing and validation for `catalog.toml` and `selection.toml`, plus glob path matching.
 - `src/store/`: Content store (`manifests/`, `models/`, `state/`, `hashes/`, `requests/`), durable atomic metadata writes, hole punching, page-cache eviction, and disk accounting.
 - `src/source/`: Origin fetchers (`huggingface`, `http`) and TLS/HTTP transport.
+- `src/p2p/`: Peer-to-peer WAN distribution, metadata manifest builder, seeding, NAT-PMP port mapping, and streaming metadata publisher.
 - `src/transfer/`: Resumable range-fetch engine, streaming whole-file SHA-256 verification, rate limiter, and peer HTTP client.
 - `src/want.rs`: Resolves selections and local requests into required segments and consumer range checksums.
 - `src/request.rs`: Persistent local consumer requests (`PUT/GET/DELETE /requests/{name}`).
@@ -25,9 +26,10 @@ static musl executable with pure-Rust TLS (`rustls`).
 ## CLI and TOML contract
 
 - `model-loader --version`: Prints `model-loader <version>` to stdout (`MODEL_LOADER_VERSION` if set at compile time, otherwise `CARGO_PKG_VERSION`).
-- `model-loader serve --mode <root|peer|both> --catalog <PATH> [OPTIONS]`: Runs a node daemon with double-dash flags (`--selection`, `--store`, `--listen`, `--node-id`, `--discovery`, `--peers`, `--k8s-service`, `--k8s-port`, `--mentat-url`, `--mentat-port`, `--mentat-prefer-tags`, `--reconcile-interval`, `--max-concurrent-transfers`, `--pull-workers`, `--origin-rate`, `--peer-rate`, `--origin-http2`, `--verify-on-start`, `--disk-budget`, `--min-free`, `--dedup`, `--local-listen`, `--relay`).
+- `model-loader serve --mode <root|peer|both> --catalog <PATH> [OPTIONS]`: Runs a node daemon with double-dash flags (`--selection`, `--store`, `--listen`, `--node-id`, `--discovery`, `--peers`, `--k8s-service`, `--k8s-port`, `--mentat-url`, `--mentat-port`, `--mentat-prefer-tags`, `--reconcile-interval`, `--max-concurrent-transfers`, `--pull-workers`, `--origin-rate`, `--peer-rate`, `--origin-http2`, `--verify-on-start`, `--disk-budget`, `--min-free`, `--dedup`, `--local-listen`, `--relay`, `--no-p2p`, `--p2p-seed`, `--p2p-rate`, `--p2p-seed-rate`, `--p2p-port-map`, `--p2p-port`).
 - `model-loader check <ADDR>`: Probes `GET /requests` on the local request API with a 3 s timeout and optional `MODEL_LOADER_LOCAL_TOKEN` bearer auth; exits 0 on HTTP 200 and 1 otherwise.
-- `catalog.toml`: Uses `[[models]]` entries (`name`, `revision`, optional `size_hint`, `notes`, `[models.source]` with `type = "huggingface" | "http"` and `repo` or `url`, optional `[[models.segment_sizes]]` with `path` and `size`). Parsed with `#[serde(deny_unknown_fields)]`.
+- `model-loader p2p-meta <DIR> --out <PATH>`: Builds peer-to-peer metadata for a model revision directory and prints its `magnet:` URI.
+- `catalog.toml`: Uses `[[models]]` entries (`name`, `revision`, optional `size_hint`, `notes`, `[models.source]` with optional `type`, `repo`, `magnet`, or `url`, optional `[[models.segment_sizes]]` with `path` and `size`). Parsed with `#[serde(deny_unknown_fields)]`.
 - `selection.toml`: Uses optional `wanted = [...]` and optional `[[partial]]` entries (`model`, optional `revision`, optional `include`, `exclude`, and `[[partial.ranges]]` with `path` and `ranges = [{ offset, length, xxh64? }]`) and optional `[[remove]]` entries (`id` of 12 lowercase alphanumerics, `model`, and a 40-digit lowercase `revision`) that purge a revision from the node's store. Parsed with `#[serde(deny_unknown_fields)]`.
 - Environment variables (read only through `src/env.rs`):
   - `HF_TOKEN` (falls back to `$HF_HOME/token`, then `~/.cache/huggingface/token`)

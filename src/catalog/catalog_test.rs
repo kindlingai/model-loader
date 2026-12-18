@@ -184,13 +184,84 @@ source = { type = "http" }"#,
         r#"[[models]]
 name = "x"
 revision = "v1"
-source = { type = "bogus", url = "https://example.com" }"#,
+source = { type = "bogus" }"#,
+        r#"[[models]]
+name = "x"
+revision = "v1"
+source = { url = "https://example.com", repo = "org/model" }"#,
+        r#"[[models]]
+name = "x"
+revision = "v1"
+source = { url = "https://example.com", magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" }"#,
+        r#"[[models]]
+name = "x"
+revision = "v1"
+source = { magnet = "https://not-a-magnet" }"#,
+        r#"[[models]]
+name = "x"
+revision = "v1"
+source = { magnet = "magnet:?dn=missing-hash" }"#,
     ] {
         assert!(
             parse(doc.as_bytes()).is_err(),
             "expected error for doc {doc:?}"
         );
     }
+}
+
+#[test]
+fn test_validate_p2p_and_optional_type_locator_table() {
+    let v2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let v1 = "0123456789abcdef0123456789abcdef01234567";
+    let doc = format!(
+        r#"
+[[models]]
+name = "p2p-only"
+revision = "abc1234"
+[models.source]
+magnet = "magnet:?xt=urn:btmh:1220{v2}&xt=urn:btih:{v1}"
+
+[[models]]
+name = "hub-only"
+revision = "abc1234"
+[models.source]
+repo = "kindlingai/demo"
+
+[[models]]
+name = "dual"
+revision = "abc1234"
+[models.source]
+magnet = "magnet:?xt=urn:btmh:1220{v2}&xt=urn:btih:{v1}"
+repo = "kindlingai/demo"
+
+[[models]]
+name = "plain-http"
+revision = "v1"
+[models.source]
+url = "https://files.example/m"
+
+[[models]]
+name = "ignored-type"
+revision = "v1"
+[models.source]
+type = "ignored-legacy"
+repo = "kindlingai/demo"
+"#
+    );
+    let c = parse(doc.as_bytes()).expect("valid locator table");
+    assert_eq!(c.models.len(), 5);
+    assert!(c.models[0].source.is_p2p_only());
+    assert_eq!(c.models[0].source.api_kind(), "p2p");
+    assert!(!c.models[1].source.is_p2p_only());
+    assert_eq!(c.models[1].source.api_kind(), "huggingface");
+    assert!(c.models[2].source.has_magnet() && c.models[2].source.has_repo());
+    assert_eq!(c.models[2].source.api_kind(), "huggingface");
+    assert!(c.models[3].source.has_url());
+    assert_eq!(c.models[3].source.api_kind(), "http");
+    assert_eq!(
+        c.models[4].source.origin_kind(),
+        Some(SourceType::HuggingFace)
+    );
 }
 
 #[test]
@@ -304,7 +375,7 @@ source = { type = "http" }"#,
             r#"[[models]]
 name = "x"
 revision = "v1""#,
-            r#"catalog: model "x": source.type is required"#,
+            r#"catalog: model "x": source requires repo, magnet, or url"#,
         ),
         (
             r#"[[models]]

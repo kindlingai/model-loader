@@ -57,6 +57,12 @@ ExecStart=/bin/sh -c '\
   if [ -n "$${MODEL_LOADER_MIN_FREE:-}" ]; then set -- "$$@" --min-free="$$MODEL_LOADER_MIN_FREE"; fi; \
   if [ -n "$${MODEL_LOADER_ORIGIN_RATE:-}" ]; then set -- "$$@" --origin-rate="$$MODEL_LOADER_ORIGIN_RATE"; fi; \
   if [ -n "$${MODEL_LOADER_PEER_RATE:-}" ]; then set -- "$$@" --peer-rate="$$MODEL_LOADER_PEER_RATE"; fi; \
+  if [ "$${MODEL_LOADER_NO_P2P:-}" = "1" ] || [ "$${MODEL_LOADER_NO_P2P:-}" = "true" ]; then set -- "$$@" --no-p2p; fi; \
+  if [ "$${MODEL_LOADER_P2P_SEED:-}" = "1" ] || [ "$${MODEL_LOADER_P2P_SEED:-}" = "true" ]; then set -- "$$@" --p2p-seed; fi; \
+  if [ -n "$${MODEL_LOADER_P2P_RATE:-}" ]; then set -- "$$@" --p2p-rate="$$MODEL_LOADER_P2P_RATE"; fi; \
+  if [ -n "$${MODEL_LOADER_P2P_SEED_RATE:-}" ]; then set -- "$$@" --p2p-seed-rate="$$MODEL_LOADER_P2P_SEED_RATE"; fi; \
+  if [ -n "$${MODEL_LOADER_P2P_PORT:-}" ]; then set -- "$$@" --p2p-port="$$MODEL_LOADER_P2P_PORT"; fi; \
+  if [ "$${MODEL_LOADER_P2P_PORT_MAP:-}" = "1" ] || [ "$${MODEL_LOADER_P2P_PORT_MAP:-}" = "true" ]; then set -- "$$@" --p2p-port-map; fi; \
   if [ -n "$${MODEL_LOADER_NODE_ID:-}" ]; then set -- "$$@" --node-id="$$MODEL_LOADER_NODE_ID"; fi; \
   exec "$$@" \
 '

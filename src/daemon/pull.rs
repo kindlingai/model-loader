@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::peer::{AVAILABILITY_TIMEOUT, Sources};
-use super::{Daemon, Error, blocking, io_err, join_all_tasks, lock};
+use super::{Daemon, Error, ErrorKind, blocking, io_err, join_all_tasks, lock};
 use crate::catalog::Model;
 use crate::server;
 use crate::store::{DEFAULT_SEGMENT_SIZE, FileManifest, Manifest, RangeCheck, RevisionState};
@@ -244,6 +244,35 @@ impl Daemon {
     }
 
     async fn publish_lazy_manifest(&self, ctx: &Ctx, m: &Model) -> Result<Arc<Manifest>, Error> {
+        if m.source.has_magnet() {
+            if self.p2p.is_enabled() {
+                let mf = self
+                    .p2p
+                    .resolve_manifest(&ctx.cancel, m, self.segment_size())
+                    .await
+                    .map_err(|e| {
+                        if let Some(ce) = ctx.err() {
+                            Error::from(ce).wrap(format!("resolve {}", m.name))
+                        } else {
+                            Error::other(format!("resolve {}: {e}", m.name))
+                        }
+                    })?;
+                let mf = self.save_manifest_async(mf).await.map_err(|e| {
+                    Error::other(format!(
+                        "save manifest: {}",
+                        crate::catalog::gofmt::os_error(&e)
+                    ))
+                })?;
+                return Ok(Arc::new(mf));
+            }
+            if m.source.is_p2p_only() {
+                return Err(Error::new(
+                    ErrorKind::P2pDisabled,
+                    crate::p2p::p2p_disabled_error(&m.name, &m.revision),
+                ));
+            }
+            // Dual source (magnet + repo) with peer-to-peer disabled: fall through to Hub.
+        }
         let src = self
             .sources
             .for_model(m)
@@ -269,6 +298,7 @@ impl Daemon {
                 path: rf.path,
                 size: rf.size,
                 sha256: rf.sha256,
+                pieces_root: String::new(),
                 segment_sha256: Vec::new(),
             };
             if fm.size == 0 && fm.sha256.is_empty() {
@@ -425,9 +455,16 @@ impl Daemon {
                 return res;
             }
             attempt += 1;
-            // What failed may have come from a LAN node with a bad copy:
-            // get it from the origin this time.
-            srcs = Arc::new(self.origin_sources(&at_commit(m, mf)));
+            // What failed may have come from a LAN node or a Hub copy that
+            // disagreed with the pinned Merkle root: re-fetch from peer-to-peer
+            // alone when the file carries a Merkle root and peer-to-peer is on,
+            // otherwise from the origin sources.
+            let fm = &mf.files[fi];
+            if !fm.pieces_root.is_empty() && m.source.has_magnet() && self.p2p.is_enabled() {
+                srcs = Arc::new(self.p2p_only_sources(m, mf, &rs));
+            } else {
+                srcs = Arc::new(self.origin_sources(&at_commit(m, mf)));
+            }
         }
     }
 
@@ -487,18 +524,40 @@ impl Daemon {
         v.unwrap_or_else(|_| Arc::new(Sources::default()))
     }
 
-    /// m's origin as its only source.
+    /// m's WAN sources (peer-to-peer when configured and enabled, then Hub/HTTP).
     pub(super) fn origin_sources(&self, m: &Model) -> Sources {
         let mut s = Sources {
             holders_only: true,
             ..Sources::default()
         };
+        if self.p2p.is_enabled()
+            && m.source.has_magnet()
+            && let Ok(Some(p2p_fetcher)) = self.p2p.fetcher(m, None, None)
+        {
+            s.fetchers.push(p2p_fetcher);
+        }
         if let Ok(src) = self.sources.for_model(m) {
             s.fetchers.push(Arc::new(WanFetcher {
                 source: src,
                 model: m.clone(),
                 rate: self.origin_rate.clone(),
             }));
+        }
+        s
+    }
+
+    /// m's peer-to-peer source alone, used when a Hub copy disagrees with the
+    /// pinned Merkle root and must be re-fetched from peer-to-peer.
+    fn p2p_only_sources(&self, m: &Model, mf: &Arc<Manifest>, rs: &Arc<RevisionState>) -> Sources {
+        let mut s = Sources {
+            holders_only: true,
+            ..Sources::default()
+        };
+        if self.p2p.is_enabled()
+            && m.source.has_magnet()
+            && let Ok(Some(p2p_fetcher)) = self.p2p.fetcher(m, Some(mf.clone()), Some(rs.clone()))
+        {
+            s.fetchers.push(p2p_fetcher);
         }
         s
     }

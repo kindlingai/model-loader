@@ -55,9 +55,15 @@ pub struct FileManifest {
     /// Size in bytes.
     #[serde(deserialize_with = "null_default")]
     pub size: i64,
-    /// Whole-file SHA-256 digest, the final authority on correctness.
+    /// Whole-file SHA-256 digest, the final authority on correctness when present.
     #[serde(deserialize_with = "null_default")]
     pub sha256: String,
+    /// Optional BEP 52 SHA-256 Merkle root (64 hex chars) from peer-to-peer metadata.
+    #[serde(
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub pieces_root: String,
     /// One SHA-256 digest per segment (the last may be shorter), when present.
     #[serde(
         skip_serializing_if = "Vec::is_empty",
@@ -217,6 +223,15 @@ impl Manifest {
             }
             if f.size < 0 {
                 return Err(format!("manifest {model}@{rev}: {p}: negative size"));
+            }
+            if !f.pieces_root.is_empty()
+                && (f.pieces_root.len() != 64
+                    || !f.pieces_root.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(format!(
+                    "manifest {model}@{rev}: {p}: invalid pieces_root {}",
+                    osx::quote(&f.pieces_root)
+                ));
             }
             let mut want = 0;
             if f.size > 0 {

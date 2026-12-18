@@ -20,16 +20,21 @@ pub const TRUST_ORIGIN: &str = "origin";
 /// Trust mode: as [`TRUST_ORIGIN`], and every consumer checksum covering the
 /// segment matched.
 pub const TRUST_REQUESTER: &str = "requester";
+/// Trust mode: a root fetched and verified the segment over peer-to-peer
+/// against the pinned info-hash and Merkle root.
+pub const TRUST_P2P: &str = "p2p";
 
 // Compact in-memory trust codes (one byte per segment).
 pub(super) const T_MANIFEST: u8 = 0;
 pub(super) const T_ORIGIN: u8 = 1;
 pub(super) const T_REQUESTER: u8 = 2;
+pub(super) const T_P2P: u8 = 3;
 
 pub(super) fn trust_code(t: &str) -> u8 {
     match t {
         "" | TRUST_MANIFEST => T_MANIFEST,
         TRUST_REQUESTER => T_REQUESTER,
+        TRUST_P2P => T_P2P,
         // TRUST_ORIGIN, or an unrecognized future mode: weakest trust level.
         _ => T_ORIGIN,
     }
@@ -39,6 +44,7 @@ pub(super) fn trust_name(c: u8) -> &'static str {
     match c {
         T_ORIGIN => TRUST_ORIGIN,
         T_REQUESTER => TRUST_REQUESTER,
+        T_P2P => TRUST_P2P,
         _ => TRUST_MANIFEST,
     }
 }
@@ -648,7 +654,7 @@ impl RevisionState {
             }
             ok = true;
             fs.complete = true;
-            if !fm.hashed() && !fm.sha256.is_empty() {
+            if !fm.hashed() && (!fm.sha256.is_empty() || !fm.pieces_root.is_empty()) {
                 fs.trust = Vec::new();
             }
         });

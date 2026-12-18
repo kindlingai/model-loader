@@ -13,11 +13,12 @@
 ## Non-goals (for now)
 
 - Cross-revision block-level dedup.
-- Full BitTorrent-style swarming (piece trading, tit-for-tat, a tracker).
-  Segments of one file do come from several nodes at once (see "Source
-  selection"), because with partial selections no single peer may hold a
-  whole file; but sources are chosen from each node's reported segments,
-  not negotiated.
+- Replacing LAN `/blob` transfers with peer-to-peer piece trading on the local
+  network. Segments of one file do come from several LAN nodes at once (see
+  "Source selection"), because with partial selections no single peer may hold
+  a whole file; LAN sources are chosen from each node's reported segments over
+  `/blob`, while public WAN peer-to-peer distribution runs as a WAN fetcher on
+  root-eligible nodes.
 - A consensus protocol for which root fetches a new catalog entry. Two roots
   racing to WAN-fetch the same new entry is handled with a soft check-LAN
   before pulling, not solved.
@@ -233,6 +234,10 @@ Each held segment records how it was verified (its trust mode):
   root checks it against that sha256 (`X-Segment-SHA256`) and keeps the
   root's trust mode, but for `manifest`: that is only the root's word, so
   the peer holds it as `origin` until it checks the whole file itself.
+- `p2p`: a root fetched and verified the segment over peer-to-peer against the
+  pinned info-hash and file Merkle root, and recorded its sha256. A peer that
+  copies it from the root checks it against that sha256 (`X-Segment-SHA256`)
+  and keeps the `p2p` trust mode until it checks the whole file itself.
 - `requester`: as `origin`, and a consumer's XXH64 (seed 0) for every
   range inside it matched. gr8 has one for every expert half in its index
   slices. Give it as `xxh64` on a selection range; a peer passes it on to
@@ -602,6 +607,32 @@ Every node, root or peer, runs the same small HTTP server (see
 - `GET /manifest/{model}/{revision}`: the manifest, once this node has it.
 - `GET /blob/{model}/{revision}/{path}`: Range-aware file serving, limited
   to byte ranges the node has already verified.
+
+## Peer-to-peer WAN distribution
+
+Catalog entries may set `magnet` (`magnet:?xt=urn:btmh:1220...&xt=urn:btih:...`)
+alone or alongside a Hugging Face `repo`. `source.type` is optional; when
+`repo`, `magnet`, or `url` is set, `type` is ignored.
+
+- **Fetcher order**: LAN peers holding the segment, then peer-to-peer (when
+  `magnet` is set and enabled), then Hugging Face Hub (when `repo` is set).
+- **Index**: when `magnet` is set and peer-to-peer is enabled, the root builds
+  the manifest from peer-to-peer metadata (sidecar `.p2p` file beside
+  `catalog.toml` or fetched from peers) without calling the Hugging Face tree
+  API. Hybrid `.pad/` alignment entries are omitted, and each file's SHA-256
+  Merkle root is recorded as `pieces_root` and verified before the file is
+  marked complete.
+- **Defaults and opt-out**: peer-to-peer downloads are enabled by default.
+  `--no-p2p` disables peer-to-peer completely: dual-source entries fall back to
+  Hugging Face `repo`, and peer-to-peer-only entries report an error without
+  blocking other models.
+- **Seeding**: `--p2p-seed` defaults off. When off, the peer-to-peer session
+  stops once wanted files are verified. When on, the node rechecks verified
+  holdings against the store (including bytes fetched from Hugging Face or LAN)
+  and seeds them back to the public peer-to-peer network.
+- **Rate limits and port mapping**: `--p2p-rate` and `--p2p-seed-rate` default
+  to unlimited. `--p2p-port-map` enables NAT-PMP port forwarding for home
+  networks (off by default, off in Kubernetes and Compose).
 
 ## Source selection
 

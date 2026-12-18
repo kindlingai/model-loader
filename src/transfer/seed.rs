@@ -50,6 +50,7 @@ impl SeedFetcher {
                 sums,
                 trusts,
                 origin: false,
+                p2p: false,
             }
         };
         let mut file = self.store.read_file(&m, path).ok()?;

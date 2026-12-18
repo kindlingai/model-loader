@@ -22,14 +22,15 @@ use crate::catalog::gofmt::path_error;
 use crate::source::{Body, BoxFuture, Source};
 use crate::store::{
     FileManifest, RangeCheck, RevisionState, SHA256_SIZE, Store, TRUST_MANIFEST, TRUST_ORIGIN,
-    TRUST_REQUESTER, uncache,
+    TRUST_P2P, TRUST_REQUESTER, uncache,
 };
 
 /// What a source vouches for about the segments it reads: for each, in
 /// order, the sha256 it holds for it and how it verified it (a store trust
 /// constant); `""` for one it does not vouch for. `origin` means this node
 /// reads them from the model's origin itself, over TLS: they are
-/// `TRUST_ORIGIN` with no sha256 to match.
+/// `TRUST_ORIGIN` with no sha256 to match. `p2p` means this node verified
+/// them over peer-to-peer against the pinned info-hash: they are `TRUST_P2P`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Claims {
     /// One sha256 per segment, in hex.
@@ -38,6 +39,8 @@ pub struct Claims {
     pub trusts: Vec<String>,
     /// Read from the model's origin by this node.
     pub origin: bool,
+    /// Verified over peer-to-peer by this node.
+    pub p2p: bool,
 }
 
 /// An opened byte range: its bytes and what the source claims for them.
@@ -846,13 +849,18 @@ impl Run<'_> {
                         bad = Some(format!(
                             "segment {i} does not match the sha256 its source claims"
                         ));
-                    } else if claim_trust == TRUST_ORIGIN || claim_trust == TRUST_REQUESTER {
+                    } else if claim_trust == TRUST_ORIGIN
+                        || claim_trust == TRUST_REQUESTER
+                        || claim_trust == TRUST_P2P
+                    {
                         // Only recognized non-manifest trust levels are carried
                         // forward; a claimed manifest trust or unknown value
                         // defaults to origin until this node checks the whole
                         // file (see RevisionState::set_complete).
                         trusts[j] = claim_trust.to_string();
                     }
+                } else if claims.p2p {
+                    trusts[j] = TRUST_P2P.to_string(); // verified over peer-to-peer by this node.
                 } else if claims.origin {
                     trusts[j] = TRUST_ORIGIN.to_string(); // fetched from the origin by this node.
                 } else if n > 1 {

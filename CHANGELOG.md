@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.7](https://github.com/kindlingai/model-loader/compare/v0.3.6...v0.3.7) (2026-12-19)
+
+
+### Bug Fixes
+
+* **p2p:** fix no-alloc metadata race and stream requested segments in order ([#105](https://github.com/kindlingai/model-loader/issues/105)) ([6928f04](https://github.com/kindlingai/model-loader/commit/6928f0403d0d333434dd36f62068cd780491599c))
+
 ## [0.3.6](https://github.com/kindlingai/model-loader/compare/v0.3.5...v0.3.6) (2026-12-19)
 
 

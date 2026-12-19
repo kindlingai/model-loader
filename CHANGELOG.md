@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.5](https://github.com/kindlingai/model-loader/compare/v0.3.4...v0.3.5) (2026-12-18)
+
+
+### Features
+
+* add peer-to-peer WAN distribution and opt-in seeding ([#101](https://github.com/kindlingai/model-loader/issues/101)) ([6c6d5a5](https://github.com/kindlingai/model-loader/commit/6c6d5a5b0d7fc7bd672d27d88f4147146896a3d6))
+
 ## [0.3.4](https://github.com/kindlingai/model-loader/compare/v0.3.3...v0.3.4) (2026-12-15)
 
 

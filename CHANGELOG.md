@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.8](https://github.com/kindlingai/model-loader/compare/v0.3.7...v0.3.8) (2026-12-19)
+
+
+### Features
+
+* **p2p,transfer:** prioritize active segment pieces and report per-segment progress ([#107](https://github.com/kindlingai/model-loader/issues/107)) ([5b01eaf](https://github.com/kindlingai/model-loader/commit/5b01eafe367788cca63c8e94d03e7aa2db50ff1c))
+
 ## [0.3.7](https://github.com/kindlingai/model-loader/compare/v0.3.6...v0.3.7) (2026-12-19)
 
 

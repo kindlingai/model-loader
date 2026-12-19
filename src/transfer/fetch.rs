@@ -206,6 +206,9 @@ impl Fetcher for PeerFetcher {
 /// Returns the indices into the fetchers to try for segment i, in order.
 pub type OrderFn = Arc<dyn Fn(usize) -> Vec<usize> + Send + Sync>;
 
+/// Invoked after one or more segments are flushed and recorded in `RevisionState`.
+pub type ProgressFn = Arc<dyn Fn() + Send + Sync>;
+
 /// Tunes [`fetch_file`]. The default fetches every segment, trying every
 /// fetcher in order, one segment at a time.
 #[derive(Clone, Default)]
@@ -258,6 +261,8 @@ pub struct Options {
     pub reorder: Option<Arc<Reorder>>,
     /// If set, adds up where each segment transfer spends its time.
     pub stats: Option<Arc<Stats>>,
+    /// If set, called whenever segments are flushed and marked done in `rs`.
+    pub on_progress: Option<ProgressFn>,
 }
 
 /// Bounds how many segments one transfer asks a source for at once (see
@@ -689,7 +694,11 @@ impl Job<'_> {
             add_since(&stats.save, t);
             res
         })
-        .await?
+        .await??;
+        if let Some(cb) = &self.opts.on_progress {
+            cb();
+        }
+        Ok(())
     }
 }
 

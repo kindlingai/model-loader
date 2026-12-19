@@ -446,7 +446,7 @@ impl Pass {
         join_all_tasks(&mut set).await;
     }
 
-    async fn fetch_one(&self, j: FileJob, s: Option<Arc<Sources>>, workers: usize) {
+    async fn fetch_one(self: &Arc<Self>, j: FileJob, s: Option<Arc<Sources>>, workers: usize) {
         let d = &self.d;
         let m = &self.w.model;
         let fm = &self.manifest.files[j.fi];
@@ -476,6 +476,10 @@ impl Pass {
             }
         }
         if !reused && err.is_none() {
+            let pass_progress = Arc::clone(self);
+            let on_progress: transfer::ProgressFn = Arc::new(move || {
+                pass_progress.report_progress();
+            });
             if self.pull {
                 err = d
                     .pull_file(
@@ -486,6 +490,7 @@ impl Pass {
                         &j.fneed.segments,
                         &j.fneed.checks,
                         workers,
+                        Some(on_progress),
                     )
                     .await
                     .err();
@@ -498,6 +503,7 @@ impl Pass {
                     limit: Some(d.limit.clone()),
                     priority: j.prio,
                     checks: j.fneed.checks.clone(),
+                    on_progress: Some(on_progress),
                     ..transfer::Options::default()
                 };
                 err = transfer::fetch_file(
@@ -536,6 +542,10 @@ impl Pass {
             d.set_status(ms);
             return;
         }
+        self.report_progress();
+    }
+
+    fn report_progress(&self) {
         let should_report = {
             let mut st = lock(&self.st);
             if st.last_progress.elapsed() >= Duration::from_secs(1) {
@@ -546,7 +556,7 @@ impl Pass {
             }
         };
         if should_report {
-            d.set_status(progress(
+            self.d.set_status(progress(
                 &self.w,
                 &self.manifest,
                 &self.need,

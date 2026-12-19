@@ -587,3 +587,36 @@ async fn worker_stops_on_canceled_wait_without_fetching() {
         src.calls()
     );
 }
+
+#[tokio::test]
+async fn fetch_invokes_on_progress_as_segments_land() {
+    let _s = setup();
+    let (_d, st) = temp_store();
+    let content = b"0123456789abcdef";
+    let fm = build_manifest_file("a.bin", content, 4);
+    let m = manifest(vec![fm.clone()]);
+    let rs = rs_of(&m);
+    let src_a = FakeFetcher::new(content, content.len() as i64);
+    let src_b = FakeFetcher::new(content, content.len() as i64);
+    let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let seen_cb = seen.clone();
+    let rs_cb = rs.clone();
+    let m_cb = m.clone();
+    // Alternate fetchers per segment so each segment flushes separately.
+    let opts = Options {
+        order: Some(Arc::new(|seg| vec![seg % 2])),
+        on_progress: Some(Arc::new(move || {
+            seen_cb.lock().unwrap().push(rs_cb.bytes_done(&m_cb));
+        })),
+        ..Options::default()
+    };
+    fetch(&st, &fm, &rs, vec![src_a, src_b], opts)
+        .await
+        .expect("fetch");
+    let snapshots = seen.lock().unwrap().clone();
+    assert!(
+        snapshots.len() >= 2,
+        "expected multiple progress callbacks as segments landed, got {snapshots:?}"
+    );
+    assert_eq!(snapshots.last().copied(), Some(content.len() as i64));
+}

@@ -42,7 +42,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub use fetch::{Claims, Fetched, Fetcher, Options, OrderFn, PeerFetcher, WanFetcher, fetch_file};
+pub use fetch::{
+    Claims, Fetched, Fetcher, Options, OrderFn, PeerFetcher, ProgressFn, WanFetcher, fetch_file,
+};
 pub use finish::{apply_checks, finish_file, pending_checks};
 pub use limit::Limiter;
 pub use peerclient::{PeerClient, escape_path};

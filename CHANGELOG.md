@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.6](https://github.com/kindlingai/model-loader/compare/v0.3.5...v0.3.6) (2026-12-19)
+
+
+### Bug Fixes
+
+* **p2p:** bootstrap magnet sessions with from_magnet and avoid sparse-file hash scans ([#103](https://github.com/kindlingai/model-loader/issues/103)) ([cb5c2df](https://github.com/kindlingai/model-loader/commit/cb5c2dfc33844351d2b6a584bb931ac003136727))
+
 ## [0.3.5](https://github.com/kindlingai/model-loader/compare/v0.3.4...v0.3.5) (2026-12-18)
 
 

@@ -879,3 +879,148 @@ async fn corrupted_hub_file_fails_merkle_root_and_refetches_from_p2p() {
     d.p2p().stop_all();
     srv_cancel.cancel();
 }
+
+#[tokio::test]
+async fn p2p_magnet_without_sidecar_fetches_bep9_metadata_and_downloads() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    let expected = write_sample_revision(&src_dir);
+
+    let published = build_p2p_metadata(
+        &src_dir,
+        &PublishOptions {
+            name: "magnet-bep9".to_string(),
+            piece_length: 16 * 1024,
+            trackers: Vec::new(),
+            comment: None,
+        },
+    )
+    .expect("publish");
+
+    // Use a v1-only magnet URI with a tracker query param (no sidecar file on downloader)
+    // to exercise TorrentSession::from_magnet -> BEP 9 metadata exchange -> rebuild.
+    let v1_magnet = format!(
+        "magnet:?xt=urn:btih:{}&dn=magnet-bep9&tr=udp%3A%2F%2F127.0.0.1%3A9%2Fannounce",
+        published.v1_info_hash
+    );
+
+    let cat_dir = tmp.path().join("seeder-cat");
+    std::fs::create_dir_all(&cat_dir).expect("mkdir");
+    std::fs::write(
+        cat_dir.join(format!("{}.p2p", published.v1_info_hash)),
+        &published.bytes,
+    )
+    .expect("write metadata");
+
+    let model = Model {
+        name: "magnet-bep9".to_string(),
+        revision: "rev1".to_string(),
+        source: Source {
+            magnet: v1_magnet,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Seeder has the sidecar metadata + verified files and serves BEP 9 + pieces.
+    let seed_store = Store::open(tmp.path().join("seed-store")).expect("seed store");
+    let mf = manifest_from_metadata_bytes(&model, &published.bytes, 16 * 1024).expect("manifest");
+    seed_store.save_manifest(&mf).expect("save manifest");
+    let seed_rs = Arc::new(seed_store.load_state(&mf).expect("load state"));
+    for fm in &mf.files {
+        let data = &expected[&fm.path];
+        let dst = seed_store.file_path(&model.name, &model.revision, &fm.path);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&dst, data).expect("write seed file");
+        for seg in 0..fm.num_segments() {
+            seed_rs.mark_segment(fm, seg, "", crate::store::TRUST_MANIFEST);
+        }
+        assert!(seed_rs.set_complete(fm));
+    }
+    seed_store.save_state(&seed_rs).expect("save state");
+
+    let mut seed_cfg = Config::new(
+        seed_store,
+        Catalog {
+            models: vec![model.clone()],
+        },
+        Selection {
+            wanted: vec!["*".to_string()],
+            ..Default::default()
+        },
+        Registry::new(false, "").expect("reg"),
+        Arc::new(Static::new(Vec::<String>::new())),
+    );
+    seed_cfg.node_id = "magnet-seeder".to_string();
+    seed_cfg.roles = vec!["root".to_string(), "peer".to_string()];
+    seed_cfg.segment_size = 16 * 1024;
+    seed_cfg.p2p = P2pConfig {
+        enabled: true,
+        seed: true,
+        catalog_dir: Some(cat_dir),
+        dht_enabled: false,
+        loopback_only: true,
+        ..P2pConfig::default()
+    };
+    let seeder = daemon::new(seed_cfg);
+    let cancel = CancellationToken::new();
+    seeder.reconcile(&cancel).await.expect("seeder reconcile");
+    let seed_addr = seeder
+        .p2p()
+        .listen_addr(&model.name, &model.revision)
+        .expect("seed addr");
+
+    // Downloader has NO catalog_dir / sidecar metadata — resolves purely from magnet via BEP 9.
+    let dl_store = Store::open(tmp.path().join("dl-store")).expect("dl store");
+    let mut cfg = Config::new(
+        dl_store.clone(),
+        Catalog {
+            models: vec![model.clone()],
+        },
+        Selection {
+            wanted: vec!["*".to_string()],
+            ..Default::default()
+        },
+        Registry::new(false, "").expect("reg"),
+        Arc::new(Static::new(Vec::<String>::new())),
+    );
+    cfg.node_id = "magnet-dl".to_string();
+    cfg.roles = vec!["root".to_string(), "peer".to_string()];
+    cfg.segment_size = 16 * 1024;
+    cfg.p2p = P2pConfig {
+        enabled: true,
+        seed: false,
+        catalog_dir: None,
+        dht_enabled: false,
+        loopback_only: true,
+        bootstrap_peers: vec![seed_addr],
+        ..P2pConfig::default()
+    };
+
+    let d = daemon::new(cfg);
+    d.reconcile(&cancel).await.expect("reconcile via magnet");
+
+    for (rel, want) in &expected {
+        let got = std::fs::read(dl_store.file_path(&model.name, &model.revision, rel))
+            .expect("read downloaded");
+        assert_eq!(&got, want, "content mismatch for {rel}");
+    }
+    let cached = dl_store
+        .dir()
+        .join("p2p")
+        .join(&model.name)
+        .join(&model.revision)
+        .join("metadata.p2p");
+    let cached_bytes = std::fs::read(&cached).expect("cached metadata.p2p");
+    assert!(
+        cached_bytes
+            .windows(b"udp://127.0.0.1:9/announce".len())
+            .any(|w| w == b"udp://127.0.0.1:9/announce"),
+        "cached metadata.p2p should preserve magnet tracker URLs"
+    );
+
+    d.p2p().stop_all();
+    seeder.p2p().stop_all();
+}

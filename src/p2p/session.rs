@@ -66,12 +66,16 @@ pub(crate) struct P2pSession {
     store: Store,
     session_dir: PathBuf,
     stage_dir: PathBuf,
+    session_config: SessionConfig,
+    download_rate: i64,
+    seed_rate: i64,
     inner: Mutex<SessionInner>,
+    shared_ctx: Arc<Mutex<Arc<Mutex<TorrentContext>>>>,
     storage: Mutex<Option<Arc<StoreBlockStorage>>>,
     selected: Mutex<HashSet<usize>>,
     stop_listener: Arc<AtomicBool>,
     listen_addr: Mutex<Option<SocketAddr>>,
-    bootstrap_peers: Vec<SocketAddr>,
+    bootstrap_peers: Mutex<Vec<SocketAddr>>,
     fallback_timeout: Duration,
     seeding: AtomicBool,
     stopped: AtomicBool,
@@ -110,6 +114,7 @@ impl P2pSession {
             enable_pex: true,
             enable_webtorrent: false,
             enable_async_verification: false,
+            skip_hash_check: true,
             ..SessionConfig::default()
         };
         if cfg.listen_port != 0 {
@@ -137,7 +142,7 @@ impl P2pSession {
                 .map_err(|e| format!("parse peer-to-peer metadata {}: {e}", path.display()))?;
             verify_metadata_matches_magnet(&meta, &m.source.magnet)?;
             let sess = TorrentSession::builder(path, &stage_dir)
-                .config(sc)
+                .config(sc.clone())
                 .build()
                 .map_err(|e| format!("create peer-to-peer session: {e}"))?;
             let stor = install_storage(&sess, store, m, &meta, stage_dir.clone())?;
@@ -154,10 +159,24 @@ impl P2pSession {
             (sess, Some(stor))
         } else {
             let _ = hashes;
-            let sess = TorrentSession::builder(&m.source.magnet, &stage_dir)
-                .config(sc)
+            // Start a metadata-only magnet bootstrap session. Point download_path
+            // at a 0-byte sentinel file so bittorrent-rs's transition_from_metadata
+            // never preallocates or SHA-1 scans gigabytes of empty sparse files
+            // while holding the context mutex; resolve_manifest intercepts the
+            // assembled metadata pieces and rebuilds the download session cleanly
+            // with skip_hash_check=true and StoreBlockStorage.
+            let sess = TorrentSession::from_magnet(&m.source.magnet, &stage_dir)
+                .config(sc.clone())
+                .select_files(&[])
                 .build()
                 .map_err(|e| format!("create peer-to-peer session from magnet: {e}"))?;
+            let no_alloc = session_dir.join("no-alloc");
+            let _ = std::fs::write(&no_alloc, b"");
+            {
+                let ctx_arc = sess.context();
+                let mut ctx = ctx_arc.lock().unwrap_or_else(|p| p.into_inner());
+                ctx.download_path = no_alloc;
+            }
             (sess, None)
         };
 
@@ -174,24 +193,29 @@ impl P2pSession {
             None
         };
 
+        let shared_ctx = Arc::new(Mutex::new(session.context()));
         let stop_listener = Arc::new(AtomicBool::new(false));
-        spawn_inbound_listener(tcp_listener, session.context(), stop_listener.clone());
+        spawn_inbound_listener(tcp_listener, shared_ctx.clone(), stop_listener.clone());
 
         Ok(Arc::new(Self {
             model: m.clone(),
             store: store.clone(),
             session_dir,
             stage_dir,
+            session_config: sc,
+            download_rate: cfg.download_rate,
+            seed_rate: cfg.seed_rate,
             inner: Mutex::new(SessionInner {
                 session,
                 started: false,
                 port_map,
             }),
+            shared_ctx,
             storage: Mutex::new(storage),
             selected: Mutex::new(HashSet::new()),
             stop_listener,
             listen_addr: Mutex::new(Some(bound_addr)),
-            bootstrap_peers: cfg.bootstrap_peers.clone(),
+            bootstrap_peers: Mutex::new(cfg.bootstrap_peers.clone()),
             fallback_timeout: cfg.fallback_timeout.unwrap_or(DEFAULT_FALLBACK_TIMEOUT),
             seeding: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -242,7 +266,12 @@ impl P2pSession {
                 .unwrap_or_else(|p| p.into_inner())
                 .info_hash
                 .clone();
-            for addr in &self.bootstrap_peers {
+            let peers = self
+                .bootstrap_peers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            for addr in &peers {
                 let _ = inner.session.connect_and_download_peer(PeerDetails {
                     info_hash: ih.clone(),
                     ip: addr.ip().to_string(),
@@ -262,7 +291,12 @@ impl P2pSession {
         default_segment_size: i64,
     ) -> Result<Manifest, String> {
         let cached = self.session_dir.join("metadata.p2p");
-        if cached.exists() {
+        let has_storage = self
+            .storage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some();
+        if cached.exists() && has_storage {
             let bytes = std::fs::read(&cached)
                 .map_err(|e| format!("read cached peer-to-peer metadata: {e}"))?;
             return super::manifest::manifest_from_metadata_bytes(
@@ -284,26 +318,87 @@ impl P2pSession {
             }
             let maybe_info = {
                 let ctx = context.lock().unwrap_or_else(|p| p.into_inner());
-                ctx.info_dict_bytes.clone()
+                if let Some(ref info) = ctx.info_dict_bytes {
+                    Some(info.clone())
+                } else if let Some(size) = ctx.metadata_size
+                    && size > 0
+                {
+                    let num_pieces = size.div_ceil(16384);
+                    if ctx.metadata_pieces.len() == num_pieces {
+                        let mut assembled = Vec::with_capacity(size);
+                        let mut ok = true;
+                        for p in 0..num_pieces as u32 {
+                            if let Some(chunk) = ctx.metadata_pieces.get(&p) {
+                                assembled.extend_from_slice(chunk);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            assembled.truncate(size);
+                            Some(assembled)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             };
             if let Some(info_bytes) = maybe_info {
-                let meta_bytes = wrap_info_dict_bytes(&info_bytes);
+                let meta_bytes = wrap_info_dict_bytes(&info_bytes, &self.model.source.magnet);
                 let mut meta = MetaInfoFile::from_bytes(&meta_bytes);
-                meta.parse()
-                    .map_err(|e| format!("parse peer-to-peer metadata from peer: {e}"))?;
-                verify_metadata_matches_magnet(&meta, &self.model.source.magnet)?;
-                let _ = write_atomic_bytes(&cached, &meta_bytes);
-                {
-                    let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                    let stor = install_storage(
-                        &inner.session,
-                        &self.store,
-                        &self.model,
-                        &meta,
-                        self.stage_dir.clone(),
-                    )?;
-                    *self.storage.lock().unwrap_or_else(|p| p.into_inner()) = Some(stor);
+                let valid = meta
+                    .parse()
+                    .map_err(|e| format!("parse peer-to-peer metadata from peer: {e}"))
+                    .and_then(|()| {
+                        verify_metadata_matches_magnet(&meta, &self.model.source.magnet)
+                    });
+                if valid.is_err() {
+                    {
+                        let mut ctx = context.lock().unwrap_or_else(|p| p.into_inner());
+                        ctx.metadata_pieces.clear();
+                        ctx.requested_metadata_pieces.clear();
+                        ctx.info_dict_bytes = None;
+                    }
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err("context canceled".to_string()),
+                        () = tokio::time::sleep(WAIT_POLL) => continue,
+                    }
                 }
+                // Carry over any live peers discovered during BEP 9 exchange so
+                // piece downloads start immediately on the rebuilt session.
+                let discovered: Vec<SocketAddr> = {
+                    let ctx = context.lock().unwrap_or_else(|p| p.into_inner());
+                    let swarm = ctx.peer_swarm.read().unwrap_or_else(|p| p.into_inner());
+                    swarm
+                        .values()
+                        .filter_map(|p| {
+                            let pg = p.lock().ok()?;
+                            let ip: std::net::IpAddr = pg.ip.parse().ok()?;
+                            (pg.port > 0).then(|| SocketAddr::new(ip, pg.port))
+                        })
+                        .collect()
+                };
+                if !discovered.is_empty() {
+                    let mut bp = self
+                        .bootstrap_peers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for addr in discovered {
+                        if !bp.contains(&addr) && bp.len() < 64 {
+                            bp.push(addr);
+                        }
+                    }
+                }
+
+                write_atomic_bytes(&cached, &meta_bytes)
+                    .map_err(|e| format!("cache peer-to-peer metadata: {e}"))?;
+                let _ = std::fs::remove_file(self.session_dir.join("no-alloc"));
+                self.rebuild_from_cached_metadata(&cached, &meta, &info_bytes)?;
                 return manifest_from_metainfo(&self.model, &meta, default_segment_size);
             }
             tokio::select! {
@@ -311,6 +406,46 @@ impl P2pSession {
                 () = tokio::time::sleep(WAIT_POLL) => {}
             }
         }
+    }
+
+    /// Replaces the bootstrap magnet session with a standard download session
+    /// backed by [`StoreBlockStorage`] and `skip_hash_check=true`.
+    fn rebuild_from_cached_metadata(
+        &self,
+        cached: &Path,
+        meta: &MetaInfoFile,
+        info_bytes: &[u8],
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = inner.session.stop();
+        let sess = TorrentSession::builder(cached, &self.stage_dir)
+            .config(self.session_config.clone())
+            .build()
+            .map_err(|e| format!("create peer-to-peer session from cached metadata: {e}"))?;
+        let stor = install_storage(
+            &sess,
+            &self.store,
+            &self.model,
+            meta,
+            self.stage_dir.clone(),
+        )?;
+        {
+            let ctx_arc = sess.context();
+            let mut ctx = ctx_arc.lock().unwrap_or_else(|p| p.into_inner());
+            ctx.metadata_size = Some(info_bytes.len());
+            ctx.info_dict_bytes = Some(info_bytes.to_vec());
+        }
+        if self.download_rate > 0 {
+            sess.set_download_limit(self.download_rate as u64);
+        }
+        if self.seed_rate > 0 {
+            sess.set_upload_limit(self.seed_rate as u64);
+        }
+        *self.shared_ctx.lock().unwrap_or_else(|p| p.into_inner()) = sess.context();
+        inner.session = sess;
+        inner.started = false;
+        *self.storage.lock().unwrap_or_else(|p| p.into_inner()) = Some(stor);
+        Ok(())
     }
 
     /// Selects the given manifest paths for download via BEP 53 file selection,
@@ -582,8 +717,17 @@ fn install_storage(
         &m.revision,
         &root_name,
         &raw_files,
-        stage_dir,
+        stage_dir.clone(),
     )?);
+    // Clean up sparse directory stubs pre-created by bittorrent-rs's default
+    // DiskIO backend (under <stage_dir>/<root_name>) so StoreBlockStorage owns
+    // all staged files.
+    if raw_files.len() > 1 && !root_name.is_empty() {
+        let stub_dir = stage_dir.join(&root_name);
+        if stub_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&stub_dir);
+        }
+    }
     let ctx_arc = session.context();
     let mut ctx = ctx_arc.lock().unwrap_or_else(|p| p.into_inner());
     ctx.storage = stor.clone();
@@ -630,12 +774,46 @@ fn write_atomic_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Wraps a raw bencoded info dictionary into a minimal valid metadata document
-/// (`d8:announce0:4:info<info_bytes>e`).
+/// Extracts percent-decoded `tr=` tracker URLs from a magnet URI.
 #[cfg(feature = "p2p")]
-fn wrap_info_dict_bytes(info_bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(info_bytes.len() + 20);
-    out.extend_from_slice(b"d8:announce0:4:info");
+fn magnet_trackers(magnet: &str) -> Vec<String> {
+    let Some(query) = magnet.trim().strip_prefix("magnet:?") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "tr"
+        {
+            let decoded = percent_encoding::percent_decode_str(v)
+                .decode_utf8_lossy()
+                .trim()
+                .to_string();
+            if !decoded.is_empty() && !out.contains(&decoded) {
+                out.push(decoded);
+            }
+        }
+    }
+    out
+}
+
+/// Wraps a raw bencoded info dictionary into a valid metadata document,
+/// preserving any `tr=` trackers from `magnet` in `announce` / `announce-list`.
+#[cfg(feature = "p2p")]
+fn wrap_info_dict_bytes(info_bytes: &[u8], magnet: &str) -> Vec<u8> {
+    let trackers = magnet_trackers(magnet);
+    let primary = trackers.first().map(String::as_str).unwrap_or("");
+    let mut out = Vec::with_capacity(info_bytes.len() + 64);
+    out.extend_from_slice(b"d8:announce");
+    out.extend_from_slice(format!("{}:{primary}", primary.len()).as_bytes());
+    if !trackers.is_empty() {
+        out.extend_from_slice(b"13:announce-listl");
+        for tr in &trackers {
+            out.extend_from_slice(format!("l{}:{tr}e", tr.len()).as_bytes());
+        }
+        out.push(b'e');
+    }
+    out.extend_from_slice(b"4:info");
     out.extend_from_slice(info_bytes);
     out.push(b'e');
     out
@@ -720,7 +898,7 @@ fn skip_bencode_value(data: &[u8], pos: &mut usize) -> Option<()> {
 #[cfg(feature = "p2p")]
 fn spawn_inbound_listener(
     listener: TcpListener,
-    context: Arc<Mutex<TorrentContext>>,
+    shared_ctx: Arc<Mutex<Arc<Mutex<TorrentContext>>>>,
     stop: Arc<AtomicBool>,
 ) {
     let _ = listener.set_nonblocking(true);
@@ -730,7 +908,7 @@ fn spawn_inbound_listener(
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, addr)) => {
-                        let ctx = context.clone();
+                        let ctx = shared_ctx.lock().unwrap_or_else(|p| p.into_inner()).clone();
                         let stop_conn = stop.clone();
                         let _ = std::thread::Builder::new()
                             .name("p2p-inbound".to_string())

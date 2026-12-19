@@ -8,7 +8,7 @@
 //! downloads and when `--p2p-seed` is enabled.
 
 #[cfg(feature = "p2p")]
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 #[cfg(feature = "p2p")]
 use std::io::Cursor;
 #[cfg(feature = "p2p")]
@@ -16,7 +16,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(feature = "p2p")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "p2p")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(feature = "p2p")]
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "p2p")]
@@ -28,8 +28,8 @@ use bittorrent_rs::internals::TorrentContext;
 use bittorrent_rs::peer_network::{PeerNetwork, TcpSocket};
 #[cfg(feature = "p2p")]
 use bittorrent_rs::{
-    MetaInfoFile, Peer, PeerDetails, PeerMessage, SessionConfig, Socket, TorrentContextStatus,
-    TorrentSession,
+    MetaInfoFile, Peer, PeerDetails, PeerMessage, SessionConfig, Socket, StreamingPieceSelector,
+    TorrentContextStatus, TorrentSession,
 };
 #[cfg(feature = "p2p")]
 use tokio_util::sync::CancellationToken;
@@ -71,6 +71,8 @@ pub(crate) struct P2pSession {
     seed_rate: i64,
     inner: Mutex<SessionInner>,
     shared_ctx: Arc<Mutex<Arc<Mutex<TorrentContext>>>>,
+    piece_cursor: Arc<AtomicU32>,
+    active_pieces: Mutex<BTreeMap<u32, usize>>,
     storage: Mutex<Option<Arc<StoreBlockStorage>>>,
     selected: Mutex<HashSet<usize>>,
     stop_listener: Arc<AtomicBool>,
@@ -86,6 +88,51 @@ struct SessionInner {
     session: TorrentSession,
     started: bool,
     port_map: Option<PortMapGuard>,
+}
+
+/// Tracks active `fetch_range` starting pieces and steers the streaming piece
+/// selector cursor to the earliest unfinished requested piece.
+#[cfg(feature = "p2p")]
+struct ActivePieceGuard<'a> {
+    session: &'a P2pSession,
+    piece: u32,
+}
+
+#[cfg(feature = "p2p")]
+impl<'a> ActivePieceGuard<'a> {
+    fn new(session: &'a P2pSession, piece: u32) -> Self {
+        let mut active = session
+            .active_pieces
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *active.entry(piece).or_insert(0) += 1;
+        if let Some((&min_piece, _)) = active.iter().next() {
+            session.piece_cursor.store(min_piece, Ordering::Relaxed);
+        }
+        Self { session, piece }
+    }
+}
+
+#[cfg(feature = "p2p")]
+impl Drop for ActivePieceGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .session
+            .active_pieces
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = active.get_mut(&self.piece) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.piece);
+            }
+        }
+        if let Some((&min_piece, _)) = active.iter().next() {
+            self.session
+                .piece_cursor
+                .store(min_piece, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(feature = "p2p")]
@@ -134,6 +181,7 @@ impl P2pSession {
             .map_err(|e| format!("peer-to-peer listener addr: {e}"))?;
         sc.listen_port = bound_addr.port();
 
+        let piece_cursor = Arc::new(AtomicU32::new(0));
         let (session, storage) = if let Some(path) = meta_source {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("read peer-to-peer metadata {}: {e}", path.display()))?;
@@ -143,6 +191,10 @@ impl P2pSession {
             verify_metadata_matches_magnet(&meta, &m.source.magnet)?;
             let sess = TorrentSession::builder(path, &stage_dir)
                 .config(sc.clone())
+                .with_selector(Arc::new(StreamingPieceSelector::new(
+                    piece_cursor.clone(),
+                    16,
+                )))
                 .build()
                 .map_err(|e| format!("create peer-to-peer session: {e}"))?;
             let stor = install_storage(&sess, store, m, &meta, stage_dir.clone())?;
@@ -211,6 +263,8 @@ impl P2pSession {
                 port_map,
             }),
             shared_ctx,
+            piece_cursor,
+            active_pieces: Mutex::new(BTreeMap::new()),
             storage: Mutex::new(storage),
             selected: Mutex::new(HashSet::new()),
             stop_listener,
@@ -317,7 +371,7 @@ impl P2pSession {
                 return Err("context canceled".to_string());
             }
             let maybe_info = {
-                let ctx = context.lock().unwrap_or_else(|p| p.into_inner());
+                let mut ctx = context.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(ref info) = ctx.info_dict_bytes {
                     Some(info.clone())
                 } else if let Some(size) = ctx.metadata_size
@@ -337,6 +391,9 @@ impl P2pSession {
                         }
                         if ok {
                             assembled.truncate(size);
+                            // Claim metadata completion under the lock so no peer worker
+                            // enters bittorrent-rs's transition_from_metadata.
+                            ctx.info_dict_bytes = Some(assembled.clone());
                             Some(assembled)
                         } else {
                             None
@@ -397,8 +454,8 @@ impl P2pSession {
 
                 write_atomic_bytes(&cached, &meta_bytes)
                     .map_err(|e| format!("cache peer-to-peer metadata: {e}"))?;
-                let _ = std::fs::remove_file(self.session_dir.join("no-alloc"));
                 self.rebuild_from_cached_metadata(&cached, &meta, &info_bytes)?;
+                let _ = std::fs::remove_file(self.session_dir.join("no-alloc"));
                 return manifest_from_metainfo(&self.model, &meta, default_segment_size);
             }
             tokio::select! {
@@ -420,6 +477,10 @@ impl P2pSession {
         let _ = inner.session.stop();
         let sess = TorrentSession::builder(cached, &self.stage_dir)
             .config(self.session_config.clone())
+            .with_selector(Arc::new(StreamingPieceSelector::new(
+                self.piece_cursor.clone(),
+                16,
+            )))
             .build()
             .map_err(|e| format!("create peer-to-peer session from cached metadata: {e}"))?;
         let stor = install_storage(
@@ -533,6 +594,7 @@ impl P2pSession {
         }
         let first_piece = (start_global / piece_len) as u32;
         let last_piece = ((end_global - 1) / piece_len) as u32;
+        let _piece_guard = ActivePieceGuard::new(self, first_piece);
 
         let mut last_progress_at = Instant::now();
         let mut last_done_bytes = {

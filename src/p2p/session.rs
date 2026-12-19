@@ -317,7 +317,7 @@ impl P2pSession {
                 return Err("context canceled".to_string());
             }
             let maybe_info = {
-                let ctx = context.lock().unwrap_or_else(|p| p.into_inner());
+                let mut ctx = context.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(ref info) = ctx.info_dict_bytes {
                     Some(info.clone())
                 } else if let Some(size) = ctx.metadata_size
@@ -337,6 +337,9 @@ impl P2pSession {
                         }
                         if ok {
                             assembled.truncate(size);
+                            // Claim metadata completion under the lock so no peer worker
+                            // enters bittorrent-rs's transition_from_metadata.
+                            ctx.info_dict_bytes = Some(assembled.clone());
                             Some(assembled)
                         } else {
                             None
@@ -397,8 +400,8 @@ impl P2pSession {
 
                 write_atomic_bytes(&cached, &meta_bytes)
                     .map_err(|e| format!("cache peer-to-peer metadata: {e}"))?;
-                let _ = std::fs::remove_file(self.session_dir.join("no-alloc"));
                 self.rebuild_from_cached_metadata(&cached, &meta, &info_bytes)?;
+                let _ = std::fs::remove_file(self.session_dir.join("no-alloc"));
                 return manifest_from_metainfo(&self.model, &meta, default_segment_size);
             }
             tokio::select! {

@@ -90,48 +90,72 @@ struct SessionInner {
     port_map: Option<PortMapGuard>,
 }
 
-/// Tracks active `fetch_range` starting pieces and steers the streaming piece
-/// selector cursor to the earliest unfinished requested piece.
+/// Tracks active `fetch_range` piece ranges, steers the streaming selector
+/// cursor, and propagates active pieces into connected peers' Priority-1
+/// `suggested_pieces` lists so `bittorrent-rs`'s `next_block_request_for_peer`
+/// completes requested segments in order instead of scattering randomly.
 #[cfg(feature = "p2p")]
 struct ActivePieceGuard<'a> {
     session: &'a P2pSession,
-    piece: u32,
+    context: Arc<Mutex<TorrentContext>>,
+    first: u32,
+    last: u32,
 }
 
 #[cfg(feature = "p2p")]
 impl<'a> ActivePieceGuard<'a> {
-    fn new(session: &'a P2pSession, piece: u32) -> Self {
-        let mut active = session
-            .active_pieces
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        *active.entry(piece).or_insert(0) += 1;
-        if let Some((&min_piece, _)) = active.iter().next() {
-            session.piece_cursor.store(min_piece, Ordering::Relaxed);
+    fn new(
+        session: &'a P2pSession,
+        context: Arc<Mutex<TorrentContext>>,
+        first: u32,
+        last: u32,
+    ) -> Self {
+        {
+            let mut active = session
+                .active_pieces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for piece in first..=last {
+                *active.entry(piece).or_insert(0) += 1;
+            }
+            if let Some((&min_piece, _)) = active.iter().next() {
+                session.piece_cursor.store(min_piece, Ordering::Relaxed);
+            }
         }
-        Self { session, piece }
+        session.sync_suggested_pieces(&context);
+        Self {
+            session,
+            context,
+            first,
+            last,
+        }
     }
 }
 
 #[cfg(feature = "p2p")]
 impl Drop for ActivePieceGuard<'_> {
     fn drop(&mut self) {
-        let mut active = self
-            .session
-            .active_pieces
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(count) = active.get_mut(&self.piece) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                active.remove(&self.piece);
+        {
+            let mut active = self
+                .session
+                .active_pieces
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for piece in self.first..=self.last {
+                if let Some(count) = active.get_mut(&piece) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        active.remove(&piece);
+                    }
+                }
+            }
+            if let Some((&min_piece, _)) = active.iter().next() {
+                self.session
+                    .piece_cursor
+                    .store(min_piece, Ordering::Relaxed);
             }
         }
-        if let Some((&min_piece, _)) = active.iter().next() {
-            self.session
-                .piece_cursor
-                .store(min_piece, Ordering::Relaxed);
-        }
+        self.session.sync_suggested_pieces(&self.context);
     }
 }
 
@@ -594,9 +618,10 @@ impl P2pSession {
         }
         let first_piece = (start_global / piece_len) as u32;
         let last_piece = ((end_global - 1) / piece_len) as u32;
-        let _piece_guard = ActivePieceGuard::new(self, first_piece);
+        let _piece_guard = ActivePieceGuard::new(self, context.clone(), first_piece, last_piece);
 
         let mut last_progress_at = Instant::now();
+        let mut last_sync_at = Instant::now();
         let mut last_done_bytes = {
             let tc = context.lock().unwrap_or_else(|p| p.into_inner());
             tc.total_bytes_downloaded.load(Ordering::Relaxed)
@@ -605,6 +630,10 @@ impl P2pSession {
         loop {
             if let Some(e) = ctx.err() {
                 return Err(e);
+            }
+            if last_sync_at.elapsed() >= Duration::from_millis(500) {
+                self.sync_suggested_pieces(&context);
+                last_sync_at = Instant::now();
             }
             let (all_ready, done_bytes, ended) = {
                 let tc = context.lock().unwrap_or_else(|p| p.into_inner());
@@ -640,6 +669,35 @@ impl P2pSession {
                     }));
                 }
                 () = tokio::time::sleep(WAIT_POLL) => {}
+            }
+        }
+    }
+
+    /// Syncs the sorted active requested piece indices (capped to 64 pieces)
+    /// into every connected peer's `suggested_pieces` list so
+    /// `bittorrent-rs`'s Priority-1 block scheduler prioritizes active segments.
+    /// Uses non-nested locks and `try_lock` on peers to prevent deadlocks.
+    fn sync_suggested_pieces(&self, context: &Arc<Mutex<TorrentContext>>) {
+        const MAX_SUGGESTED: usize = 64;
+        let active: Vec<u32> = {
+            let map = self.active_pieces.lock().unwrap_or_else(|p| p.into_inner());
+            map.keys().copied().take(MAX_SUGGESTED).collect()
+        };
+        let (wanted, peer_swarm) = {
+            let tc = context.lock().unwrap_or_else(|p| p.into_inner());
+            let wanted: Vec<u32> = active
+                .into_iter()
+                .filter(|&p| !tc.is_piece_local(p))
+                .collect();
+            (wanted, tc.peer_swarm.clone())
+        };
+        let peers: Vec<Arc<Mutex<Peer>>> = {
+            let swarm = peer_swarm.read().unwrap_or_else(|p| p.into_inner());
+            swarm.values().cloned().collect()
+        };
+        for peer in peers {
+            if let Ok(mut pg) = peer.try_lock() {
+                pg.suggested_pieces = wanted.clone();
             }
         }
     }

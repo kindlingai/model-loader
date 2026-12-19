@@ -399,7 +399,7 @@ impl Daemon {
                 super::disk::segment_needs(&mf, &rs, fi, &segs, self.block_size()),
             )
             .await?;
-        self.pull_file(ctx, &m, &mf, fi, &segs, &used, self.pull_workers)
+        self.pull_file(ctx, &m, &mf, fi, &segs, &used, self.pull_workers, None)
             .await
     }
 
@@ -419,13 +419,24 @@ impl Daemon {
         segs: &[bool],
         checks: &[RangeCheck],
         workers: usize,
+        on_progress: Option<transfer::ProgressFn>,
     ) -> Result<(), Error> {
         let rs = self.rev_state_async(mf).await.map_err(|e| io_err(&e))?;
         let mut srcs = self.pull_sources(ctx, m, mf).await;
         let mut attempt = 0;
         loop {
-            self.pull_segments(ctx, m, mf, fi, &rs, segs, &srcs, workers)
-                .await?;
+            self.pull_segments(
+                ctx,
+                m,
+                mf,
+                fi,
+                &rs,
+                segs,
+                &srcs,
+                workers,
+                on_progress.clone(),
+            )
+            .await?;
             let (st, mf2, rs2, checks2) =
                 (self.store.clone(), mf.clone(), rs.clone(), checks.to_vec());
             let (name, rev) = (m.name.clone(), m.revision.clone());
@@ -578,6 +589,7 @@ impl Daemon {
         segs: &[bool],
         srcs: &Arc<Sources>,
         workers: usize,
+        on_progress: Option<transfer::ProgressFn>,
     ) -> Result<(), Error> {
         let fm = &mf.files[fi];
         let file = claim_key(m, fm);
@@ -596,7 +608,17 @@ impl Daemon {
                     mine,
                 };
                 let res = self
-                    .fetch_claimed(ctx, m, mf, fi, rs, &guard.mine, srcs, workers)
+                    .fetch_claimed(
+                        ctx,
+                        m,
+                        mf,
+                        fi,
+                        rs,
+                        &guard.mine,
+                        srcs,
+                        workers,
+                        on_progress.clone(),
+                    )
                     .await;
                 drop(guard);
                 res?;
@@ -673,6 +695,7 @@ impl Daemon {
         mine: &[bool],
         srcs: &Arc<Sources>,
         workers: usize,
+        on_progress: Option<transfer::ProgressFn>,
     ) -> Result<(), Error> {
         let fm = &mf.files[fi];
         let mut queue = Vec::new();
@@ -689,13 +712,14 @@ impl Daemon {
         let errs = Arc::new(Mutex::new(Vec::new()));
         let mut set = JoinSet::new();
         for _ in 0..workers {
-            let (d, ctx, m, mf, rs, srcs) = (
+            let (d, ctx, m, mf, rs, srcs, on_progress) = (
                 self.arc(),
                 ctx.clone(),
                 m.clone(),
                 mf.clone(),
                 rs.clone(),
                 srcs.clone(),
+                on_progress.clone(),
             );
             let (queue, errs) = (queue.clone(), errs.clone());
             set.spawn(async move {
@@ -706,7 +730,10 @@ impl Daemon {
                     let Some(need) = lock(&queue).next() else {
                         return;
                     };
-                    if let Err(e) = d.pull_fetch(&ctx, &m, &mf, fi, &rs, need, &srcs).await {
+                    if let Err(e) = d
+                        .pull_fetch(&ctx, &m, &mf, fi, &rs, need, &srcs, on_progress.clone())
+                        .await
+                    {
                         lock(&errs).push(e);
                     }
                 }
@@ -731,6 +758,7 @@ impl Daemon {
         rs: &Arc<RevisionState>,
         need: Vec<bool>,
         srcs: &Arc<Sources>,
+        on_progress: Option<transfer::ProgressFn>,
     ) -> Result<(), Error> {
         // Each transfer waits for a slot, at the caller's priority (the
         // first caller's, for a chunk many want), as long as the caller does
@@ -754,6 +782,7 @@ impl Daemon {
             wait: Some(ctx.clone()),
             timeout: PULL_TIMEOUT,
             stats: Some(self.pull_stats.clone()),
+            on_progress,
             ..transfer::Options::default()
         };
         transfer::fetch_file(

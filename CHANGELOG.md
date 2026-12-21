@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.9](https://github.com/kindlingai/model-loader/compare/v0.3.8...v0.3.9) (2026-12-21)
+
+
+### Bug Fixes
+
+* **transfer,requests:** enable aarch64 sha2 asm and extend lease during wait ([#109](https://github.com/kindlingai/model-loader/issues/109)) ([06f295a](https://github.com/kindlingai/model-loader/commit/06f295a256effc28c7bfa574957a0269d758408a))
+
 ## [0.3.8](https://github.com/kindlingai/model-loader/compare/v0.3.7...v0.3.8) (2026-12-19)
 
 

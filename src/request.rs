@@ -439,6 +439,33 @@ impl Registry {
         self.lock().get(name).cloned()
     }
 
+    /// Extends a live leased request's `updated` timestamp to `now` when at
+    /// least `min(ttl / 4, 30s)` has elapsed, keeping active waiters from
+    /// being pruned during long downloads without rewriting on every poll.
+    pub fn touch(&self, name: &str) -> bool {
+        let mut reqs = self.lock();
+        let Some(req) = reqs.get_mut(name) else {
+            return false;
+        };
+        if req.ttl_seconds == 0 {
+            return false;
+        }
+        let now = OffsetDateTime::now_utc();
+        if req.expired_at(now) {
+            return false;
+        }
+        let min_age_ms = req.ttl_seconds.saturating_mul(250).clamp(100, 30_000) as i64;
+        if now < req.updated + time::Duration::milliseconds(min_age_ms) {
+            return false;
+        }
+        req.updated = now;
+        if let Ok(data) = serde_json::to_vec_pretty(req) {
+            let path = self.dir.join(format!("{}.json", req.name));
+            let _ = write_atomic_rename(&path, &data);
+        }
+        true
+    }
+
     /// Releases the request named `name`, reporting whether there was one.
     /// An error means there was one, but it could not be removed.
     pub fn delete(&self, name: &str) -> Result<bool, Error> {

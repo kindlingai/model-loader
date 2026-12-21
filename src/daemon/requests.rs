@@ -179,7 +179,8 @@ impl Daemon {
     }
 
     /// Waits until `name` becomes ready or invalid, or `cancel` ends, returning
-    /// its latest status.
+    /// its latest status. While actively waiting, refreshes the request's TTL
+    /// lease so long downloads are not pruned mid-transfer.
     pub async fn wait_request(
         &self,
         cancel: &CancellationToken,
@@ -191,7 +192,7 @@ impl Daemon {
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             let mut ch = self.change.subscribe();
-            let st = self.request_status_blocking(name).await;
+            let st = self.wait_poll_blocking(name).await;
             match &st {
                 None => return None,
                 Some(s) if s.state == STATE_READY || s.state == STATE_INVALID => return st,
@@ -203,6 +204,21 @@ impl Daemon {
                 _ = cancel.cancelled() => return self.request_status_blocking(name).await, // as it is now, not as it was
             }
         }
+    }
+
+    /// Touches any active lease on `name` and reads its latest status off the
+    /// async threads.
+    async fn wait_poll_blocking(&self, name: &str) -> Option<RequestStatus> {
+        let (d, name) = (self.arc(), name.to_string());
+        blocking(move || {
+            if let Some(reqs) = &d.requests {
+                reqs.touch(&name);
+            }
+            d.request_status(&name)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// request_status, off the async threads: it reads the manifest and

@@ -874,3 +874,47 @@ async fn request_during_pass_takes_next_slot() {
         got.len().saturating_sub(2)
     );
 }
+
+/// An active `wait_request` keeps a short-TTL leased request alive past its
+/// original expiry, and stops extending once the waiter leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_request_extends_lease_while_waiting() {
+    let _c = chunk1();
+    let f = RequestFleet::new().await;
+    let dir = temp_dir();
+    let d = f.node(dir.path());
+    let mut req = rank_request("leased", 0, 10);
+    req.ttl_seconds = 1;
+    d.put_request(req).expect("PutRequest");
+
+    let wait_cancel = CancellationToken::new();
+    let dd = d.clone();
+    let wc = wait_cancel.clone();
+    let waiter = tokio::spawn(async move { dd.wait_request(&wc, "leased").await });
+
+    // Sleep past the initial 1s TTL while pruning repeatedly; the active waiter must keep it alive.
+    for _ in 0..7 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            d.prune_expired_requests(),
+            0,
+            "active waiter's leased request was pruned"
+        );
+    }
+
+    wait_cancel.cancel();
+    let st = waiter.await.expect("join waiter");
+    assert!(
+        st.is_some(),
+        "request disappeared while wait_request was active"
+    );
+
+    // Once no waiter is polling, the lease expires and prunes normally.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        d.prune_expired_requests(),
+        1,
+        "lease should expire once waiter stops"
+    );
+    assert!(d.request_status("leased").is_none());
+}
